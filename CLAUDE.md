@@ -153,9 +153,12 @@ qair-v2/
   and shot sampling (section 6) is applied to it. Greedy exact match of the whole answer is
   logged as a secondary metric. Break both down by solution length (`len(steps)`) and
   graph size (nodes, edges).
-  Protocol *(proposed, confirm in Phase 2)*: after `<ans>`, the answer prefix
-  `<entity> is a` is teacher-forced and the collapse is read at the next position; for
-  `cot`, the model first generates its steps greedily up to `<ans>`.
+  Protocol (confirmed):
+  - `no_cot`: force the prefix `<entity> is a` after `<ans>`, then apply the 2-candidate
+    collapse at the concept position.
+  - `cot`: greedy generation up to `</cot>`. If there is no `</cot>` after 128 generated
+    tokens, force `</cot>`. Then force `<ans> <entity> is a` and apply the same
+    2-candidate collapse. Log the rate of forced endings per run.
 - Cache: **one shared, format-independent cache** holding token-id segments (question,
   steps, answer), the two option token ids **in question order** plus which one is the
   answer, the concept-token index inside the answer, the graph (`idx_to_symbol`, `edges`,
@@ -167,8 +170,11 @@ qair-v2/
   length percentiles per format, how often the gold answer is the *first* option in the
   question (shortcut check, should be about 50%), and questions duplicated across splits
   (leakage check).
-- Later (Phase 7, not now): ProntoQA. Track B (frozen Qwen3.5-0.8B/2B with a reasoning head
-  on StrategyQA/GSM8K) is future work. Don't build it unless I ask.
+- **ProntoQA is the second dataset (P2)**, built in Phase 7 with this same pipeline. It has
+  negated rules, so it tests destructive interference (contradictions cancelling) more
+  directly than ProsQA. Key comparison: the Q1 vs A1 gap on ProntoQA vs on ProsQA.
+- Track B (frozen Qwen3.5-0.8B/2B with a reasoning head on StrategyQA/GSM8K) is future
+  work. Don't build it unless I ask.
 
 ## 6. Model: interference attention (`src/qair/layers/quantum_block.py`)
 
@@ -211,6 +217,15 @@ after Phase 3; items marked *(Phase 3)* are not implemented yet.
      prediction is the majority vote, with a seeded random tie-break for even shot counts.
      Report accuracy vs shots (mean ± std over the repeats).
    - **Q3's PennyLane head measures only the 2 candidates.**
+7. **Latent think steps (Q1-think, P2; run only after the P1 results)** *(Phase 3 builds the
+   hook, with K = 0 by default, which is identical to Q1)*:
+   - K latent "think" positions between the question and `<ans>`. At each step, the
+     final-layer state at the last position (its Pauli readout) is projected back as the
+     next position's input embedding. No token is sampled and nothing collapses.
+   - Loss on the answer only. K ∈ {0, 2, 4, 8}, with an optional Coconut-style curriculum.
+     Report accuracy vs K, per difficulty.
+   - Rationale: autoregressive decoding is repeated collapse; latent steps keep the
+     reasoning in superposition until the single final measurement.
 
 Ablation flags:
 - `gate_type ∈ {circuit, dense}`: Q1-circuit vs Q1-dense.
@@ -223,7 +238,8 @@ Ablation flags:
 - `born_head`: A4. `born_head=False` must use the head Linear(d, 2d) → Linear(2d, V) with
   log-softmax, so it matches `BornHead`'s real DOF to within V parameters *(Phase 3)*.
 - `early_collapse` *(Phase 3)*: A7. After every layer, project each head's state onto its
-  top-k basis states (k = 1), with a straight-through estimator for the gradient.
+  top-k basis states (k = 1), **renormalise** (as in a physical collapse) and **keep the
+  phase**, with a straight-through estimator for the gradient.
 - `use_phase`: kept in code, **not in the experiment matrix.** Setting it to False makes
   only the *encoding* real and non-negative. The complex rotation gates put phases back,
   so a_ij stays complex and interference is not removed. A1 is the real "no interference"
@@ -231,7 +247,10 @@ Ablation flags:
   doesn't justify 3 seeds of T4 time.
 - Q3 *(Phase 3)*: Q1-circuit with a PennyLane circuit output head (6 qubits,
   `StronglyEntanglingLayers`). The device is configurable; choose the default from
-  `scripts/bench_qdevices.py` (Phase 4).
+  `scripts/bench_qdevices.py` (Phase 4). The head has 2 outcomes, mapped to the options
+  **in question order**, and is trained with a 2-way loss at the concept position.
+  A6 (the classical twin) uses the same 2-way loss. Q3 is compared mainly against A6,
+  not Q1.
 
 Implementation notes:
 - **Complex ops must run in fp32.** Wrap the quantum block in
@@ -262,14 +281,16 @@ Resolved decisions (2026-12-08):
   or narrowing the MLP as needed. The sharpness/temperature applies to every attention
   variant, softmax included. Q2 is P2.
 
-Open questions (resolve before Phase 3):
-1. A7: after the top-1 projection, renormalise the state, or keep the kept amplitude
-   (and so its norm) as is?
-2. Q3 training: its PennyLane head has only the 2 candidate outcomes, so how is it trained
-   alongside the vocab-level next-token loss? Proposal: the vocab head (Born) is trained
-   as usual, and the PennyLane head gets a 2-way NLL at the concept-token position.
-   Its two outcomes must map to the options **in question order**, never "target first",
-   or the outcome index leaks the label.
+- A7 renormalises after the top-1 projection and keeps the phase. Q3 and A6 use a 2-way
+  loss at the concept position, with outcomes in question order; Q3 is compared with A6.
+- Eval protocol confirmed (section 5). ProntoQA is a P2 dataset. Q1-think is P2, and
+  Phase 3 builds its hook with K = 0 as the default.
+
+Open questions:
+1. Q1-think needs a "no latent feedback" control, or it repeats the Coconut result that
+   "Illusion of Superposition" criticises: Q1 with K learned pause embeddings
+   (same K, same compute, no fed-back state). Add it next to Q1-think?
+2. Which models run on ProntoQA beyond Q1-circuit and A1 (e.g. B1 and A5 for scale)?
 
 ## 7. Experiment matrix (all on ProsQA, 3 seeds each)
 
@@ -283,9 +304,11 @@ Open questions (resolve before Phase 3):
 | Q1-dense | quantum GPT, dense unitary gates, Pauli readout (same as Q1-circuit), `no_cot` | upper-bound variant; only the gates differ from Q1-circuit | | P2 |
 | B2 | softmax GPT, `cot` | explicit CoT baseline | | P2 |
 | Q2 | quantum GPT (circuit), `cot` | quantum model with explicit CoT | | P2 |
+| Q1-think | Q1-circuit with K ∈ {0, 2, 4, 8} latent think steps (section 6, item 7) | deferred measurement across steps; decided after P1 results | | P2 |
+| ProntoQA | the second dataset (negated rules) | key comparison: the Q1 vs A1 gap on ProntoQA vs ProsQA | | P2 |
 | Q1-dense-reim | Q1-dense with the [Re, Im] readout | optional readout variant (not an ablation, not matched) | | P3 |
-| Q3 | Q1-circuit + PennyLane circuit output head (6 qubits, `StronglyEntanglingLayers`, simulated) | hybrid circuit head | | P3 |
-| A6 | Q3 with the PennyLane head replaced by a classical head | classical twin of Q3 | Q3 | P3 |
+| Q3 | Q1-circuit + PennyLane circuit output head (6 qubits, `StronglyEntanglingLayers`, simulated; 2-way loss) | hybrid circuit head; compared mainly against A6 | | P3 |
+| A6 | Q3 with the PennyLane head replaced by a classical head (same 2-way loss) | classical twin of Q3 | Q3 | P3 |
 | A2 | `use_unitary=False` | no unitary constraint (dense gates only) | Q1-dense | P3 |
 | A3 | Q1-circuit with `norm=softmax`: softmax(β·√dh·\|a\|) | quantum encoding, classical normalisation | Q1-circuit | P3 |
 | A4 | Q1-circuit with `born_head=False` (Linear(d,2d) → Linear(2d,V)) | softmax output head | Q1-circuit | P3 |
@@ -345,15 +368,20 @@ report on **test** once.
 1. **Data:** download (pinned commit + SHA-256), inspect and **pause for review**,
    tokenizer, preprocess with cache, dataset/collate, tests.
 2. **Baseline:** `softmax_gpt.py` (with per-head temperature), `train.py`, `eval.py`
-   (restricted two-candidate collapse for every model, plus greedy exact match),
-   checkpoint/resume, CPU smoke run (tiny config, overfit 32 examples to about 100%).
+   (restricted two-candidate collapse with the section 5 protocol for every model, the
+   forced-ending rate, plus greedy exact match), checkpoint/resume. Ends with the CPU smoke
+   run (tiny config, overfit 32 examples to about 100%), the resume-equivalence test, a
+   ready-to-run Colab cell for a short B1 run on the T4, time-per-epoch logging, and an
+   estimate of the full B1 run time on a T4.
 3. **Quantum model:** all model changes in section 6. That means `quantum_gpt.py` via the
    registry, the fp32 autocast guard, circuit gates plus the PennyLane equivalence test,
    per-head sharpness β, the Pauli readout (unnormalised, plus ‖ψ‖²) for both gate types and
    the optional [Re, Im] variant, the coefficient-phase flag (A1), the matched A4 head,
    early collapse (A7), eval-only shot sampling on the restricted collapse, and the Q3
-   PennyLane head (2 candidate outcomes) plus its classical twin A6. Also the parameter-match
-   tests for every row of section 7, and a CPU smoke run that also overfits 32 examples.
+   PennyLane head (2 candidate outcomes) plus its classical twin A6. The model must
+   already support K latent think steps (K = 0 default, identical to Q1). Also the
+   parameter-match tests for every row of section 7, and a CPU smoke run that also overfits
+   32 examples.
 4. **Colab:** `notebooks/colab_driver.ipynb`, `make_experiment_matrix.py` (P1/P2/P3 groups),
    `aggregate_results.py`, and a short README section "How to run on Colab".
    `scripts/bench_qdevices.py`, run on a Colab T4: compare `default.qubit` + torch +
@@ -363,7 +391,7 @@ report on **test** once.
    in `thesis_assets/tables/`.
 5. **Coconut baselines** B3/B4.
 6. **Mechanism analysis** scripts and figures.
-7. (Only when I ask) ProntoQA, then Track B.
+7. **ProntoQA** (P2 dataset) through the Phase 1 pipeline, then (only when I ask) Track B.
 
 ## 11. How to work with me
 

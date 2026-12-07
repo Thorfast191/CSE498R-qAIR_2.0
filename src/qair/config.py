@@ -62,6 +62,8 @@ class DataConfig:
     source_commit: str | None = None
     url_template: str | None = None  # placeholders: {repo} {commit} {split}
     sha256: dict[str, str] = field(default_factory=dict)  # split -> expected SHA-256
+    expected_counts: dict[str, int] = field(default_factory=dict)  # split -> asserted size
+    fmt: str = "no_cot"  # target format, applied in dataset.py: "no_cot" or "cot"
 
 
 @dataclass

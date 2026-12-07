@@ -1,0 +1,14 @@
+# ProsQA, as released with Coconut (Hao et al., 2024), MIT licence.
+# Pinned to one commit so the data can never change under us (CLAUDE.md section 5).
+# Experiment YAMLs include this file through `_base_`.
+
+data:
+  name: prosqa
+  source_repo: facebookresearch/coconut
+  source_commit: 27273cb8cca4bb763c041a63b036d0c3b7cbbb48
+  url_template: https://raw.githubusercontent.com/{repo}/{commit}/data/prosqa_{split}.json
+  # SHA-256 of each raw file at that commit; verified on every download.
+  sha256:
+    train: "99e40ce7e9107fd02e35bcd78a7a4479bd57f415bab0a6efd37cc11a72e594f6"
+    valid: "c74e0de24f1e90ec48b1a993e6458a7be4caeef3928f5104e3c2e45d689a5249"
+    test: "82ddc0afe6ee30eb31bb16fa208e293e55278a20fa987098d48519cae7e12680"

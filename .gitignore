@@ -1,0 +1,38 @@
+# --- Python / tooling ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# --- Data, checkpoints, results (never commit; CLAUDE.md section 3) ---
+# Local default for $QAIR_ROOT (raw/, processed/, checkpoints/, results/, hf_cache/).
+/workspace/
+raw/
+processed/
+checkpoints/
+results/
+hf_cache/
+wandb/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# --- Secrets ---
+.env
+.env.*
+*.pem
+*.key
+credentials*.json
+.claude/settings.local.json
+
+# --- OS / editors ---
+.DS_Store
+.vscode/
+.idea/

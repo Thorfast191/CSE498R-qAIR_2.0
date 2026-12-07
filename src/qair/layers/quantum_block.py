@@ -15,9 +15,20 @@ Everything is classically simulated with complex tensors: it scales like normal
 attention (no 2^n blow-up), so it is "quantum-inspired", not quantum hardware.
 
 Ablation flags:
-  use_phase=False   -> amplitudes are real and non-negative => no destructive interference
+  use_phase=False   -> only the *encoding* psi is real and non-negative. This does NOT
+                       remove destructive interference: the complex rotation gates
+                       (Uq, Uk, Uv) put phases back, so a_ij = <q_i|k_j> is still complex.
+                       The phase Linear is kept (it gets zero gradient) so the parameter
+                       count is unchanged. Not part of the experiment matrix; the real
+                       "no interference" ablation (A1, coefficients |a_ij|) is added in
+                       Phase 3 (see CLAUDE.md section 6).
   use_unitary=False -> plain complex linear map instead of a unitary rotation
   norm="softmax"    -> standard softmax over |scores| (classical control)
+  born_head=False   -> plain Linear output head. NOT yet parameter-matched to BornHead;
+                       the matched head arrives in Phase 3.
+
+Parameter counts must use real degrees of freedom (qair.utils.params.count_real_params):
+BornHead.basis is a complex parameter, which `numel()` counts only once.
 """
 import math
 import torch
@@ -40,7 +51,7 @@ class QuantumEncoding(nn.Module):
         r = F.softplus(self.mag(x))                         # non-negative magnitudes
         theta = math.pi * torch.tanh(self.phase(x))
         if not self.use_phase:
-            theta = theta * 0.0                             # no phase => no destructive interference
+            theta = theta * 0.0                             # real encoding only; rotations re-add phase
         psi = torch.polar(r, theta).view(B, T, self.h, self.dh)
         return psi / psi.abs().pow(2).sum(-1, keepdim=True).clamp_min(1e-12).sqrt()  # (B,T,H,dh)
 
@@ -156,6 +167,8 @@ class QuantumGPT(nn.Module):
 
 
 if __name__ == "__main__":
+    from qair.utils.params import count_real_params  # params = real degrees of freedom
+
     torch.manual_seed(0)
     V, B, T = 100, 2, 16
     idx = torch.randint(0, V, (B, T))
@@ -166,7 +179,7 @@ if __name__ == "__main__":
         U = m.blocks[0].attn.Uq.matrix()
         unit_err = (U @ U.conj().transpose(-1, -2) - torch.eye(U.shape[-1])).abs().max().item()
         print(f"{str(cfg):28s} loss={loss.item():.3f}  probs_sum={logp.exp().sum(-1).mean():.4f}  "
-              f"unitary_err={unit_err:.1e}  params={sum(p.numel() for p in m.parameters()):,}")
+              f"unitary_err={unit_err:.1e}  params={count_real_params(m):,}")
     # causality check: changing a future token must not change earlier outputs
     m = QuantumGPT(V, d_model=64, n_heads=4, n_layers=2).eval()
     a, _ = m(idx); idx2 = idx.clone(); idx2[:, -1] = (idx2[:, -1] + 1) % V; b, _ = m(idx2)

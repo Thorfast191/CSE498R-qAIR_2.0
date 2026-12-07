@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qair"
+version = "0.1.0"
+description = "Quantum-inspired interference attention for multi-path reasoning (CSE499 thesis, Track A)."
+requires-python = ">=3.10"
+# Lower-bound pins only: exact pins would make `pip install -e .` replace Colab's CUDA torch.
+# The exact versions used are logged with every run instead (CLAUDE.md section 8).
+dependencies = [
+    "torch>=2.3",
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+wandb = ["wandb>=0.17"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "real_data: needs the downloaded ProsQA files; skipped when they are absent",
+]

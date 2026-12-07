@@ -1,0 +1,28 @@
+# Shared defaults for every experiment (CLAUDE.md section 7).
+# Other YAML files inherit from this one with `_base_: [relative/path.yaml, ...]`.
+# Any key can be overridden on the command line: `python -m qair.<module> cfg.yaml train.lr=1e-3`.
+
+exp_id: debug
+seed: 0
+
+paths:
+  root: null      # null -> $QAIR_ROOT -> <repo>/workspace
+  scratch: null   # null -> $QAIR_SCRATCH -> no fast local copy
+
+data:
+  name: prosqa
+
+model:
+  name: softmax_gpt
+  d_model: 256
+  n_heads: 4
+  n_layers: 4
+  max_len: 512
+
+train:
+  lr: 3.0e-4
+  warmup_steps: 500
+  weight_decay: 0.1
+  batch_size: 64
+  grad_clip: 1.0
+  wandb: false

@@ -13,8 +13,16 @@ reasoning paths in parallel and reason better than sequential CoT at the same si
 
 **Track A (this repo, main contribution):** train small transformers **from scratch** on
 ProsQA, replacing softmax attention with **interference attention**:
-complex states, learned unitary rotations, Born-rule normalisation in place of softmax,
+complex states, learned unitary rotations (main model: parameterised **circuit** gates;
+dense unitaries as an upper-bound variant), Born-rule normalisation in place of softmax,
 complex value mixing so phases can cancel, and a Born-rule output head.
+
+**Core claim: deferred measurement.** CoT collapses to one discrete token after every
+step. Our model keeps only *soft* measurements (expectation values) inside the network and
+collapses once, at the output. Training uses next-token NLL over the vocabulary; evaluation
+collapses over the two answer candidates (Born rule for the quantum models). Ablation A7
+("early collapse") forces a hard collapse after every layer to test whether deferring
+measurement is what matters.
 
 **Related work this thesis must engage with:**
 - Coconut (Hao et al., 2024): continuous latent chain-of-thought.
@@ -31,8 +39,14 @@ complex value mixing so phases can cancel, and a Born-rule output head.
   Never claim quantum speedup or quantum advantage.
 - "Entanglement" here means **non-separable complex mixing across positions**, not true
   tensor-product entanglement. Say so wherever the word appears.
-- Every ablation must be **parameter-matched** (within ±1%) to the full model. Write a test
-  that enforces this.
+- "Qubits", "circuit" and "Pauli expectations" in the circuit-gate model are exact classical
+  simulations: d_head = 2^n is *read as* n qubits, and the gates are 2^n × 2^n matrices.
+  The PennyLane head in Q3 also runs on a simulator. Say so wherever these words appear.
+- **Parameters are counted as real degrees of freedom** (a complex parameter counts as 2)
+  in tests, tables and the thesis. Use `qair.utils.params.count_real_params`.
+- Every ablation (A1–A7) must be **parameter-matched** (within ±1%, real DOF) to its
+  reference model (section 7). Write a test that enforces this. B* and S* runs are
+  intentionally not matched.
 - Report mean ± std over **3 seeds** minimum. Never cherry-pick runs.
 - If a result looks too good, check for data leakage between splits before reporting it.
 
@@ -42,10 +56,13 @@ complex value mixing so phases can cancel, and a Born-rule output head.
   (free T4, 16 GB, fp16 only, no bf16; sessions can drop at any time and last about 12 h max)**.
   Kaggle GPUs are a backup.
 - Colab: mount Drive, `git clone` or `git pull` the repo, `pip install -e .`, then run modules
-  with `python -m qair.<module>`.
+  with `python -m qair.<module>`. The notebook sets `QAIR_ROOT=/content/drive/MyDrive/qair`
+  and `QAIR_SCRATCH=/content/qair_local`.
   **Notebooks are thin drivers only. All logic lives in `src/`.**
 - My local machine may have no GPU. Every component must run on CPU with a tiny config
   (seconds) for tests and smoke runs. **Never start long training runs locally.**
+  Local env: `.venv` with Python 3.12 (matches Colab) and CPU-only torch.
+  Device selection is CUDA if available, else CPU. Never MPS (patchy complex support).
 - Google Drive layout. Paths come from config/env, never hard-coded:
   ```
   /content/drive/MyDrive/qair/
@@ -91,87 +108,202 @@ qair-v2/
 │   ├── analysis/
 │   │   ├── probe_frontier.py   # Phase 6 mechanism analysis
 │   │   └── interference.py
-│   └── utils/{seed.py, ckpt.py, logging.py, hashing.py}
+│   └── utils/{seed.py, ckpt.py, logging.py, hashing.py, params.py}
 ├── scripts/
 │   ├── make_experiment_matrix.py   # writes all experiment YAMLs
-│   └── aggregate_results.py        # runs.jsonl -> mean±std tables (CSV + LaTeX)
+│   ├── aggregate_results.py        # runs.jsonl -> mean±std tables (CSV + LaTeX)
+│   └── bench_qdevices.py           # PennyLane device benchmark (run on Colab T4)
+├── thesis_assets/tables/           # generated LaTeX tables that go into the thesis
 ├── notebooks/colab_driver.ipynb
 └── tests/                          # pytest, CPU only, the whole suite runs in < 60 s
 ```
 
 ## 5. Data: ProsQA (primary)
 
-- Source: the ProsQA files released with Coconut (facebookresearch/coconut on GitHub;
-  expected `data/prosqa_{train,valid,test}.json`). **Inspect the real files and print the
-  schema and 2 examples before writing the preprocessing code. Don't assume field names.**
-- Expected size: about 14.8k train / 257 valid / 419 test. Assert the counts once you've
-  checked them.
+- Source: the ProsQA files released with Coconut (facebookresearch/coconut on GitHub, MIT
+  licence), **pinned to commit `27273cb8cca4bb763c041a63b036d0c3b7cbbb48`**:
+  `data/prosqa_{train,valid,test}.json`. The SHA-256 of each file is recorded in
+  `configs/data/prosqa.yaml` and verified on every download.
+  **Inspect the real files and print the schema and 2 examples before writing the
+  preprocessing code. Don't assume field names.**
+- Size: **17,886 train / 300 valid / 500 test** (checked against the real files at the
+  pinned commit; this matches the Coconut paper). Assert these counts in code.
+- Schema: `question` (str: facts, then "Is X a A or B?"), `answer` (str: "X is a A."),
+  `steps` (list[str], 3–6 sentences), `idx_to_symbol` (list[str]: graph nodes, 14–28),
+  `edges` (list of [u, v] meaning "u is a v", 15–63), `root` (entity node), `target`
+  (answer node), `neg_target` (the other option's node).
+- Inspection facts: the two options in the question are always {target, neg_target}; the
+  gold answer is the first option 49.7% / 48.0% / 52.0% of the time (train/valid/test, so
+  there's no order shortcut); no valid/test question appears in train; the train vocabulary
+  has 62 word/punctuation types and valid/test contain no unseen tokens; the longest `cot`
+  sequence is about 405 tokens, which fits max_len = 512.
 - Each problem: a set of graph facts and rules, a question asking which of two concepts the
   entity is, gold reasoning steps, and the answer.
 - Tokenisation: a **word-level vocab built from the train split only** (symbols, relation
-  words, special tokens `<pad> <bos> <eos> <sep> <cot> </cot> <ans>`). Save the vocab with
-  the processed cache.
-- Two target formats, chosen by config:
-  - `no_cot`: `question <ans> answer`
-  - `cot`: `question <cot> steps </cot> <ans> answer`
+  words, special tokens `<pad> <unk> <bos> <eos> <sep> <cot> </cot> <ans>`, with `<pad>` = 0).
+  `<unk>` covers words never seen in train. `<sep>` is reserved and currently unused.
+  Save the vocab with the processed cache.
+- Two target formats, chosen by config **in `dataset.py`** (not in the cache):
+  - `no_cot`: `<bos> question <ans> answer <eos>`
+  - `cot`: `<bos> question <cot> steps </cot> <ans> answer <eos>`
   - Loss only on tokens after the question (labels = -100 elsewhere).
-- Metric: exact-match accuracy of the predicted answer. Also break it down by solution
-  length and graph size (fields permitting).
-- Cache: `processed/prosqa_<sha1(preprocess-config + raw file hashes)[:10]>.pt`.
+- Metric (the same for **every** model): **restricted collapse** over the two candidates
+  {target, neg_target}. At the answer's concept-token position, p is renormalised over the
+  two candidate tokens and the larger one is the prediction. This is the reported accuracy,
+  and shot sampling (section 6) is applied to it. Greedy exact match of the whole answer is
+  logged as a secondary metric. Break both down by solution length (`len(steps)`) and
+  graph size (nodes, edges).
+  Protocol *(proposed, confirm in Phase 2)*: after `<ans>`, the answer prefix
+  `<entity> is a` is teacher-forced and the collapse is read at the next position; for
+  `cot`, the model first generates its steps greedily up to `<ans>`.
+- Cache: **one shared, format-independent cache** holding token-id segments (question,
+  steps, answer), the two option token ids **in question order** plus which one is the
+  answer, the concept-token index inside the answer, the graph (`idx_to_symbol`, `edges`,
+  `root`, `target`, `neg_target`) and difficulty metadata, so every model uses the same
+  vocab. Options are never stored target-first, so candidate order cannot leak the label:
+  `processed/prosqa_<sha1(preprocess-config + raw file hashes + PREPROCESS_VERSION)[:10]>.pt`.
   Load it if present, otherwise build it. Write to a temp file, then `os.replace`.
+- Preprocessing must report: split counts, vocab size, `<unk>` rates per split, sequence
+  length percentiles per format, how often the gold answer is the *first* option in the
+  question (shortcut check, should be about 50%), and questions duplicated across splits
+  (leakage check).
 - Later (Phase 7, not now): ProntoQA. Track B (frozen Qwen3.5-0.8B/2B with a reasoning head
   on StrategyQA/GSM8K) is future work. Don't build it unless I ask.
 
 ## 6. Model: interference attention (`src/qair/layers/quantum_block.py`)
 
-This file is already written and tested. Its pipeline:
+This file is already written and tested (Phase 0). The pipeline below is the **target**
+after Phase 3; items marked *(Phase 3)* are not implemented yet.
 1. **Quantum encoding / superposition:** real input becomes ψ = r·e^{iθ}, unit-normalised
    per head.
-2. **Rotation gates:** a learned unitary U = exp(A − Aᴴ) per head, giving q, k, v.
+2. **Rotation gates:** a learned unitary per head, giving q, k, v. `gate_type` *(Phase 3)*:
+   - `dense`: U = exp(A − Aᴴ) (the current implementation). Used by **Q1-dense**, the
+     upper-bound variant.
+   - `circuit`: n = log2(d_head) "qubits" (d_head must be a power of 2), L layers
+     (default 4). Each layer applies RY then RZ on every qubit, then a CNOT chain
+     CNOT(0,1), CNOT(1,2), …, CNOT(n−2,n−1). U is built from Kronecker products in
+     PyTorch. Used by **Q1-circuit, the main model**. A test builds the same circuit in
+     PennyLane (`default.qubit`) and checks that `qml.matrix(...)` equals our U to within
+     1e-5 (same wire order and gate conventions).
 3. **Interference / "entanglement":** complex overlaps a_ij = ⟨q_i|k_j⟩, causal mask,
+   learnable per-head **sharpness** β *(Phase 3)*: a ← a·|a|^(β−1), then
    **Born normalisation** Σ_j|a_ij|² = 1 instead of softmax, then complex value mixing
-   (phases can cancel).
+   (phases can cancel). β is initialised to 1 and kept positive. Every attention variant
+   gets the same per-head sharpness, including the softmax ones, where it acts as a
+   learnable temperature: softmax(β·√dh·|a|) for A3, and softmax(β·q·k/√dh) for the
+   softmax GPT baselines.
 4. **Amplitudes:** the mixed complex state.
-5. **Soft measurement:** [Re, Im] goes through a Linear layer into the real residual stream.
-   No hard collapse inside the network.
-6. **Collapse:** `BornHead`, p(y) = |⟨y|ψ⟩|² / Σ. Train with NLL. Argmax/sampling only at
-   inference.
+5. **Soft measurement** (no hard collapse inside the network) *(Phase 3)*. **Pauli readout
+   for both Q1-circuit and Q1-dense**, so the two differ only in their gates. Per head, the
+   *unnormalised* expectations ψᴴZ_iψ (n of them) and ψᴴZ_iZ_jψ for all pairs i < j,
+   plus ‖ψ‖² as an explicit feature, so the cancellation signal (how much norm the
+   interference removed) is kept. That gives n + n(n−1)/2 + 1 features per head (22 at
+   d_head = 64), then a Linear layer into the real residual stream.
+   The current [Re, Im] → Linear readout becomes an optional P3 variant (`readout=reim`).
+6. **Collapse:**
+   - **Training:** next-token NLL over the whole vocabulary. Quantum variants use
+     `BornHead`, p(y) = |⟨y|ψ⟩|² / Σ_y; baselines use a softmax head.
+   - **Evaluation, every model:** restricted collapse over the two candidates
+     {target, neg_target}, p renormalised over the two (section 5). This is the reported
+     accuracy.
+   - **Eval-only shot sampling** *(Phase 3)*, applied to the restricted two-candidate
+     distribution of every model: shots ∈ {1, 10, 100, 1000}, 5 repeats each. The
+     prediction is the majority vote, with a seeded random tie-break for even shot counts.
+     Report accuracy vs shots (mean ± std over the repeats).
+   - **Q3's PennyLane head measures only the 2 candidates.**
 
-Ablation flags (already implemented and parameter-matched):
-`use_phase`, `use_unitary`, `norm ∈ {born, softmax}`, `born_head`.
+Ablation flags:
+- `gate_type ∈ {circuit, dense}`: Q1-circuit vs Q1-dense.
+- `readout ∈ {pauli, reim}`: `pauli` everywhere by default; `reim` is the optional P3
+  variant.
+- `norm ∈ {born, softmax}`: A3.
+- coefficient phase *(Phase 3, new flag)*: complex a (Q1) vs |a| (A1 = Born(|a|)).
+- `use_unitary`: A2. Only meaningful for `gate_type=dense`, since circuit gates are
+  unitary by construction.
+- `born_head`: A4. `born_head=False` must use the head Linear(d, 2d) → Linear(2d, V) with
+  log-softmax, so it matches `BornHead`'s real DOF to within V parameters *(Phase 3)*.
+- `early_collapse` *(Phase 3)*: A7. After every layer, project each head's state onto its
+  top-k basis states (k = 1), with a straight-through estimator for the gradient.
+- `use_phase`: kept in code, **not in the experiment matrix.** Setting it to False makes
+  only the *encoding* real and non-negative. The complex rotation gates put phases back,
+  so a_ij stays complex and interference is not removed. A1 is the real "no interference"
+  ablation. It would also leave the phase Linear as dead, zero-gradient parameters, and it
+  doesn't justify 3 seeds of T4 time.
+- Q3 *(Phase 3)*: Q1-circuit with a PennyLane circuit output head (6 qubits,
+  `StronglyEntanglingLayers`). The device is configurable; choose the default from
+  `scripts/bench_qdevices.py` (Phase 4).
 
 Implementation notes:
 - **Complex ops must run in fp32.** Wrap the quantum block in
-  `torch.autocast(device_type="cuda", enabled=False)` and cast its input to float32.
+  `torch.autocast(device_type=x.device.type, enabled=False)` (not hard-coded `"cuda"`, so the
+  CPU tests exercise it) and cast its input to float32.
   AMP fp16 is fine for the MLP and embeddings only. Check that the loss has no NaN/inf
   under AMP on a CPU-simulated tiny run, plus one short GPU run.
-- `matrix_exp` is recomputed every forward pass. That's acceptable at d_head ≤ 64, but cache
-  U per forward pass so q/k/v don't recompute it more than needed.
+- Each gate's U (`matrix_exp` or circuit product) is computed once per forward pass.
+  Uq, Uk and Uv are three different matrices, so there is no repeated work to cache.
+- Sharpness: clamp |a| ≥ eps before |a|^(β−1) so masked zeros don't give NaN, and
+  parameterise β so it stays positive (e.g. β = exp(s), s initialised to 0).
+- Complex `nn.Parameter`s (`BornHead.basis`): if GradScaler, AdamW or gradient clipping
+  mishandles complex gradients, store them as separate real and imaginary parameters, as
+  `RotationGate` does. Same maths, so this fallback is pre-approved.
+- `BornHead` log-probabilities: use log p.clamp_min(eps) − log Σp in place of
+  log(p/Σp + 1e-12), which caps the loss at about 27.6.
 - `softmax_gpt.py` must share embeddings, positional encoding, MLP, LayerNorm and the
   training code with `quantum_gpt.py`, so the **only** difference is the attention block
   and the head.
 
+Resolved decisions (2026-12-08):
+- Collapse happens at two stages: next-token NLL over the vocabulary in training, and the
+  restricted two-candidate collapse at evaluation for every model. Q3's PennyLane head
+  measures only the 2 candidates.
+- Pauli readout uses unnormalised expectations plus ‖ψ‖² per head. Q1-dense uses the same
+  Pauli readout; [Re, Im] is an optional P3 variant.
+- A2 is for dense gates only. A5 is matched to the main model's real DOF (±1%), widening
+  or narrowing the MLP as needed. The sharpness/temperature applies to every attention
+  variant, softmax included. Q2 is P2.
+
+Open questions (resolve before Phase 3):
+1. A7: after the top-1 projection, renormalise the state, or keep the kept amplitude
+   (and so its norm) as is?
+2. Q3 training: its PennyLane head has only the 2 candidate outcomes, so how is it trained
+   alongside the vocab-level next-token loss? Proposal: the vocab head (Born) is trained
+   as usual, and the PennyLane head gets a 2-way NLL at the concept-token position.
+   Its two outcomes must map to the options **in question order**, never "target first",
+   or the outcome index leaks the label.
+
 ## 7. Experiment matrix (all on ProsQA, 3 seeds each)
 
-| ID | Model | Notes |
-|----|-------|-------|
-| B1 | softmax GPT, `no_cot` | direct-answer baseline |
-| B2 | softmax GPT, `cot` | explicit CoT baseline |
-| B3 | Coconut-style continuous thought | Phase 5; reimplement minimally or wrap official code |
-| B4 | B3 without latent feedback | the "Illusion of Superposition" control |
-| Q1 | quantum GPT, `no_cot` | **main model** |
-| Q2 | quantum GPT, `cot` | |
-| A1 | Q1 with `use_phase=False` | no destructive interference |
-| A2 | Q1 with `use_unitary=False` | no unitary constraint |
-| A3 | Q1 with `norm=softmax` | quantum encoding, classical normalisation |
-| A4 | Q1 with `born_head=False` | softmax output head |
-| A5 | **parameter-matched classical**: softmax GPT widened to Q1's parameter count | **the key control** |
-| S* | Q1 sweeps: d_head ∈ {16, 32, 64}, layers ∈ {2, 4, 6} | scaling |
+| ID | Model | Notes | Matched to | Priority |
+|----|-------|-------|------------|----------|
+| Q1-circuit | quantum GPT, circuit gates, Pauli readout, `no_cot` | **main model** | | P1 |
+| B1 | softmax GPT, `no_cot` | direct-answer baseline | | P1 |
+| A5 | **parameter-matched classical**: softmax GPT with only the MLP hidden width resized (wider or narrower, as needed) to Q1-circuit's real-DOF count | **the key control** | Q1-circuit | P1 |
+| A1 | Q1-circuit with coefficients \|a\|: Born(\|a\|) | no phase in the attention coefficients, so no destructive interference from them | Q1-circuit | P1 |
+| A7 | Q1-circuit with `early_collapse` (top-1 basis projection per head after every layer, straight-through) | "collapse like CoT" control | Q1-circuit | P1 |
+| Q1-dense | quantum GPT, dense unitary gates, Pauli readout (same as Q1-circuit), `no_cot` | upper-bound variant; only the gates differ from Q1-circuit | | P2 |
+| B2 | softmax GPT, `cot` | explicit CoT baseline | | P2 |
+| Q2 | quantum GPT (circuit), `cot` | quantum model with explicit CoT | | P2 |
+| Q1-dense-reim | Q1-dense with the [Re, Im] readout | optional readout variant (not an ablation, not matched) | | P3 |
+| Q3 | Q1-circuit + PennyLane circuit output head (6 qubits, `StronglyEntanglingLayers`, simulated) | hybrid circuit head | | P3 |
+| A6 | Q3 with the PennyLane head replaced by a classical head | classical twin of Q3 | Q3 | P3 |
+| A2 | `use_unitary=False` | no unitary constraint (dense gates only) | Q1-dense | P3 |
+| A3 | Q1-circuit with `norm=softmax`: softmax(β·√dh·\|a\|) | quantum encoding, classical normalisation | Q1-circuit | P3 |
+| A4 | Q1-circuit with `born_head=False` (Linear(d,2d) → Linear(2d,V)) | softmax output head | Q1-circuit | P3 |
+| B3 | Coconut-style continuous thought | Phase 5; reimplement minimally or wrap official code | | P3 |
+| B4 | B3 without latent feedback | the "Illusion of Superposition" control | | P3 |
+| S* | Q1-circuit sweeps: d_head ∈ {16, 32, 64}, layers ∈ {2, 4, 6} | scaling | | P3 |
+
+Run P1 first, then P2, then P3. With A1 defined as Born(|a|), Q1 = Born(a), A1 = Born(|a|)
+and A3 = softmax(β·√dh·|a|) form a clean set: Q1 vs A1 isolates phase, A1 vs A3 isolates
+the normalisation. "Matched to" means within ±1% real DOF, enforced by a test.
+A5 may need a *narrower* MLP than B1: Q1-circuit's attention has fewer parameters than
+standard attention, so the exact width depends on the vocab size (computed in Phase 3).
 
 Defaults: d_model = 256, heads = 4, layers = 4, AdamW lr = 3e-4, warmup = 500 steps,
 cosine decay, weight decay = 0.1, batch size as large as fits on a T4, gradient clipping 1.0.
-Early stopping on validation accuracy. Pick the best checkpoint on **valid**, report on
-**test** once.
+Early stopping on validation accuracy, ties broken by validation loss (the valid set is
+small, so one example moves accuracy by about 0.3%). Pick the best checkpoint on **valid**,
+report on **test** once.
 
 ## 8. Training infrastructure requirements
 
@@ -182,11 +314,15 @@ Early stopping on validation accuracy. Pick the best checkpoint on **valid**, re
   - Write to `tmp` then `os.replace`. Keep `last.pt`, `prev.pt` and `best.pt`.
 - **Auto-resume:** if `last.pt` exists for the run name, resume from it. A test must show
   that resumed training gives identical loss to uninterrupted training for a few steps on CPU.
+  Mid-epoch resume needs a reproducible data order: shuffle each epoch with a generator
+  seeded by (seed, epoch) and skip the batches already consumed.
 - Run name: `{exp_id}_s{seed}`.
 - **Logging:** append one JSON line per run with final metrics to `results/runs.jsonl`.
   Per-step CSV logging. W&B is optional and off by default (`wandb=false`).
-- **Reproducibility:** `utils/seed.py` sets all seeds and cuDNN deterministic flags.
-  Log the seed, config hash and git hash.
+- **Reproducibility:** `utils/seed.py` sets all seeds and cuDNN deterministic flags
+  (plus `CUBLAS_WORKSPACE_CONFIG`, which deterministic CUDA needs).
+  Log the seed, config hash, git hash, and the exact torch / CUDA / Python versions.
+  The config hash excludes `seed` and `paths`, so all seeds of one experiment share it.
 - `scripts/aggregate_results.py` turns runs.jsonl into mean ± std per experiment ID, written
   as CSV and as a LaTeX `booktabs` table I can paste into my thesis.
 
@@ -205,13 +341,26 @@ Early stopping on validation accuracy. Pick the best checkpoint on **valid**, re
 
 0. **Scaffold:** pyproject, layout, config system, paths, `.gitignore`, pytest setup.
    Move `quantum_block.py` into `src/qair/layers/` and turn its `__main__` checks into tests.
-1. **Data:** download, inspect, tokenizer, preprocess with cache, dataset/collate, tests.
-2. **Baseline:** `softmax_gpt.py`, `train.py`, `eval.py`, checkpoint/resume, CPU smoke run
-   (tiny config, overfit 32 examples to about 100%).
-3. **Quantum model:** `quantum_gpt.py` via the registry, the fp32 autocast guard, the
-   parameter-match test, and a CPU smoke run that also overfits 32 examples.
-4. **Colab:** `notebooks/colab_driver.ipynb`, `make_experiment_matrix.py`,
+   Fix the wrong `use_phase` docstring. Add `count_real_params`.
+1. **Data:** download (pinned commit + SHA-256), inspect and **pause for review**,
+   tokenizer, preprocess with cache, dataset/collate, tests.
+2. **Baseline:** `softmax_gpt.py` (with per-head temperature), `train.py`, `eval.py`
+   (restricted two-candidate collapse for every model, plus greedy exact match),
+   checkpoint/resume, CPU smoke run (tiny config, overfit 32 examples to about 100%).
+3. **Quantum model:** all model changes in section 6. That means `quantum_gpt.py` via the
+   registry, the fp32 autocast guard, circuit gates plus the PennyLane equivalence test,
+   per-head sharpness β, the Pauli readout (unnormalised, plus ‖ψ‖²) for both gate types and
+   the optional [Re, Im] variant, the coefficient-phase flag (A1), the matched A4 head,
+   early collapse (A7), eval-only shot sampling on the restricted collapse, and the Q3
+   PennyLane head (2 candidate outcomes) plus its classical twin A6. Also the parameter-match
+   tests for every row of section 7, and a CPU smoke run that also overfits 32 examples.
+4. **Colab:** `notebooks/colab_driver.ipynb`, `make_experiment_matrix.py` (P1/P2/P3 groups),
    `aggregate_results.py`, and a short README section "How to run on Colab".
+   `scripts/bench_qdevices.py`, run on a Colab T4: compare `default.qubit` + torch +
+   backprop (CUDA), `lightning.qubit` + adjoint and `lightning.gpu` + adjoint at
+   4/6/10/16/20 qubits, batch 64, timing forward + backward. Pick the fastest device at 6
+   qubits as Q3's default (it stays configurable), and write the results as a LaTeX table
+   in `thesis_assets/tables/`.
 5. **Coconut baselines** B3/B4.
 6. **Mechanism analysis** scripts and figures.
 7. (Only when I ask) ProntoQA, then Track B.
@@ -228,6 +377,8 @@ Early stopping on validation accuracy. Pick the best checkpoint on **valid**, re
 - Ask before changing anything in sections 1, 2, 6 or 7, since those are thesis-level
   decisions.
 - Prefer simple, readable code with type hints and docstrings. I'll defend this code in a viva.
-- Add dependencies only when needed. Pin them in pyproject:
-  torch, numpy, pyyaml, tqdm, pytest, matplotlib, and wandb as an optional extra.
+- Add dependencies only when needed. Give them **lower-bound** pins in pyproject (exact pins
+  would make `pip install -e .` replace Colab's CUDA torch): torch, numpy, pyyaml, tqdm,
+  pytest, matplotlib (Phase 6), pennylane (Phase 3; dev/test and Q3), and wandb as an
+  optional extra. Each run logs the exact versions instead.
 - If something in this plan is technically wrong or there's a better way, say so directly.

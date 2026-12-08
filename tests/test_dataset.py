@@ -99,3 +99,35 @@ def test_too_long_sequences_raise(cache: dict) -> None:
 def test_unknown_format_raises(cache: dict) -> None:
     with pytest.raises(ValueError, match="unknown format"):
         ProsQADataset.from_cache(cache, "train", "chain", max_len=512)
+
+
+# --------------------------------------------------------------------------------------
+# Stratified training subsets (data.train_subset)
+# --------------------------------------------------------------------------------------
+def synthetic_records(counts: dict[int, int]) -> list[dict]:
+    """Records with only the fields the subset needs: idx and meta.n_steps."""
+    steps = [s for s, n in sorted(counts.items()) for _ in range(n)]
+    return [{"idx": i, "meta": {"n_steps": s}} for i, s in enumerate(steps)]
+
+
+def test_stratified_subset_is_proportional_exact_and_fixed() -> None:
+    from collections import Counter
+
+    from qair.data.dataset import stratified_subset
+
+    records = synthetic_records({3: 500, 4: 300, 5: 150, 6: 50})
+    subset = stratified_subset(records, 100)
+    assert len(subset) == 100
+    assert Counter(r["meta"]["n_steps"] for r in subset) == {3: 50, 4: 30, 5: 15, 6: 5}
+    assert [r["idx"] for r in subset] == sorted(r["idx"] for r in subset)
+    assert subset == stratified_subset(records, 100)            # same subset for every run/seed
+    assert len(stratified_subset(records, 7)) == 7              # rounding still hits the total
+    assert stratified_subset(records, "full") == records
+
+
+@pytest.mark.parametrize("bad", [0, 1001, "half"])
+def test_stratified_subset_rejects_bad_sizes(bad) -> None:
+    from qair.data.dataset import stratified_subset
+
+    with pytest.raises(ValueError):
+        stratified_subset(synthetic_records({3: 600, 4: 400}), bad)

@@ -12,6 +12,7 @@ from qair.config import (
     config_hash,
     load_config,
     save_config,
+    unused_model_settings,
 )
 from qair.paths import REPO_ROOT
 
@@ -36,11 +37,11 @@ def test_base_inheritance_child_wins(tmp_path: Path) -> None:
 
 
 def test_later_bases_override_earlier_ones(tmp_path: Path) -> None:
-    write(tmp_path, "a.yaml", "model: {d_model: 64, n_layers: 2}\n")
-    write(tmp_path, "b.yaml", "model: {d_model: 128}\n")
+    write(tmp_path, "a.yaml", "model: {n_qubits: 4, n_layers: 2}\n")
+    write(tmp_path, "b.yaml", "model: {n_qubits: 5}\n")
     child = write(tmp_path, "c.yaml", "_base_: [a.yaml, b.yaml]\n")
     cfg = load_config(child)
-    assert (cfg.model.d_model, cfg.model.n_layers) == (128, 2)
+    assert (cfg.model.n_qubits, cfg.model.n_layers) == (5, 2)
 
 
 def test_base_cycle_raises(tmp_path: Path) -> None:
@@ -111,8 +112,77 @@ def test_save_then_load_roundtrip(tmp_path: Path) -> None:
     assert not list((tmp_path / "run").glob("*.tmp"))
 
 
-def test_run_name() -> None:
-    assert load_config(None, ["exp_id=Q1", "seed=2"]).run_name == "Q1_s2"
+def test_run_name_contains_settings_hash_and_seed() -> None:
+    # A model that uses every setting (Phase 3's quantum model; the config layer accepts
+    # the name before the registry knows it).
+    cfg = load_config(None, ["exp_id=Q1", "seed=2", "model.name=quantum_gpt", "model.n_qubits=5",
+                             "model.circuit_layers=3", "model.think_steps=2",
+                             "data.train_subset=1000", "train.max_epochs=20", "train.patience=off"])
+    assert cfg.run_name == f"Q1_q5c3k2_n1000_e20poff_{config_hash(cfg)[:6]}_s2"
+
+
+def test_softmax_run_name_leaves_out_circuit_layers_and_think_steps() -> None:
+    cfg = load_config(None, ["exp_id=B1", "model.n_qubits=5"])
+    assert cfg.run_name == f"B1_q5_nfull_e50p10_{config_hash(cfg)[:6]}_s0"   # n_qubits always stays
+    assert unused_model_settings(cfg.model) == ("circuit_layers", "think_steps")
+    assert unused_model_settings(load_config(None, ["model.name=quantum_gpt"]).model) == ()
+
+
+def test_width_follows_n_qubits() -> None:
+    m = load_config(None, ["model.n_qubits=4", "model.n_heads=4"]).model
+    assert (m.d_head, m.d_model) == (16, 64)
+    assert (Config().model.d_head, Config().model.d_model) == (64, 256)
+
+
+def test_union_settings_accept_keyword_or_integer() -> None:
+    assert load_config(None, ["data.train_subset=full"]).data.train_subset == "full"
+    assert load_config(None, ["data.train_subset=500"]).data.train_subset == 500
+    assert load_config(None, ["train.patience=7"]).train.patience == 7
+    # YAML 1.1 reads a bare `off` as false; it must still mean "no early stopping".
+    assert load_config(None, ["train.patience=off"]).train.patience == "off"
+    assert load_config(None, ["train.patience='off'"]).train.patience == "off"
+
+
+@pytest.mark.parametrize("bad", [
+    "model.n_qubits=2", "model.n_qubits=8", "model.circuit_layers=0", "model.circuit_layers=9",
+    "model.think_steps=3", "model.think_steps=2",          # K > 0 is not allowed for softmax_gpt
+    "data.train_subset=0", "data.train_subset=half", "data.fmt=cot2",
+    "train.max_epochs=0", "train.patience=0", "train.patience=true", "train.patience=never",
+    "seed=-1", "train.eval_split=test", "train.micro_batch_size=128", "eval.split=dev",
+    "exp_id='a b'",
+])
+def test_invalid_settings_raise(bad: str) -> None:
+    with pytest.raises(ConfigError):
+        load_config(None, [bad])
+
+
+def test_hash_ignores_session_and_eval_settings_but_not_training_ones() -> None:
+    base = config_hash(load_config(None, []))
+    for same in ("train.max_minutes=30", "train.stop_after_steps=5", "train.log_every=1",
+                 "train.micro_batch_size=16", "train.ckpt_every=100", "train.wandb=true",
+                 "eval.shot_repeats=3", "eval.batch_size=8", "seed=9"):
+        assert config_hash(load_config(None, [same])) == base, same
+    for different in ("train.max_epochs=10", "train.patience=off", "data.train_subset=100",
+                      "model.n_qubits=5", "data.fmt=cot"):
+        assert config_hash(load_config(None, [different])) != base, different
+
+
+def test_hash_and_run_name_ignore_settings_the_model_does_not_use() -> None:
+    softmax = load_config(None, [])
+    assert softmax.model.name == "softmax_gpt"
+    ignored = load_config(None, ["model.circuit_layers=2"])          # softmax has no circuit
+    assert (config_hash(ignored), ignored.run_name) == (config_hash(softmax), softmax.run_name)
+    # A model that uses them (or any model not listed as ignoring them) keeps them.
+    quantum = load_config(None, ["model.name=quantum_gpt"])
+    for different in ("model.circuit_layers=2", "model.think_steps=2"):
+        other = load_config(None, ["model.name=quantum_gpt", different])
+        assert config_hash(other) != config_hash(quantum), different
+        assert other.run_name != quantum.run_name, different
+
+
+def test_cli_can_require_a_config_file() -> None:
+    with pytest.raises(SystemExit):
+        cli_config(["seed=1"], require_file=True)
 
 
 def test_cli_splits_file_and_overrides(tmp_path: Path) -> None:

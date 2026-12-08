@@ -1,0 +1,19 @@
+# CPU smoke run: a tiny B1 (d_model = 4 heads x 2**4 = 64, 2 layers) trained on 100
+# stratified training examples and evaluated on the same 100. It should reach ~100%
+# accuracy within seconds-to-minutes on a laptop CPU. Not an experiment; never reported.
+#   python -m qair.train configs/experiments/smoke_b1.yaml
+_base_: B1.yaml
+exp_id: smoke_b1
+data:
+  train_subset: 100
+model:
+  n_qubits: 4
+  n_layers: 2
+train:
+  batch_size: 20
+  lr: 3.0e-3
+  warmup_steps: 20
+  max_epochs: 300
+  patience: "off"
+  eval_split: train
+  target_acc: 1.0

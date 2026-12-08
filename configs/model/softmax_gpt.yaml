@@ -1,0 +1,4 @@
+# Softmax-attention GPT baseline (B1, B2; A5 resizes model.mlp_hidden in Phase 3).
+# Width comes from n_qubits for every model: d_head = 2**n_qubits, d_model = n_heads * d_head.
+model:
+  name: softmax_gpt

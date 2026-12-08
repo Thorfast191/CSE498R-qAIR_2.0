@@ -1,0 +1,6 @@
+# B1: softmax GPT, direct answer (no_cot). P1 baseline, 3 seeds (seed=0,1,2 on the CLI).
+#   python -m qair.train configs/experiments/B1.yaml seed=0
+_base_: [../base.yaml, ../data/prosqa.yaml, ../model/softmax_gpt.yaml]
+exp_id: B1
+data:
+  fmt: no_cot

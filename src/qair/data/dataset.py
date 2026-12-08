@@ -28,9 +28,9 @@ from typing import Any, Sequence
 import torch
 from torch.utils.data import Dataset
 
+from qair.config import FORMATS
 from qair.data.tokenizer import WordTokenizer
 
-FORMATS = ("no_cot", "cot")
 IGNORE_INDEX = -100
 
 
@@ -56,6 +56,36 @@ def build_sequence(record: dict, fmt: str, tok: WordTokenizer) -> Encoded:
     seq = [*prompt, *before_answer, *record["answer"], tok.eos_id]
     concept_pos = len(prompt) + len(before_answer) + record["concept_pos"]
     return Encoded(seq=seq, prompt_len=len(prompt), concept_pos=concept_pos)
+
+
+SUBSET_SEED = 0  # fixed on purpose: every run and every seed sees the same training subset
+
+
+def stratified_subset(records: Sequence[dict], size: int | str, seed: int = SUBSET_SEED) -> list[dict]:
+    """`size` records stratified by number of reasoning steps (or all of them for "full").
+
+    Each step-count group gets a share proportional to its size (largest-remainder
+    rounding, so the total is exactly `size`). Records are drawn within each group with
+    a fixed-seed generator and returned in their original order.
+    """
+    if size == "full":
+        return list(records)
+    if not isinstance(size, int) or not 1 <= size <= len(records):
+        raise ValueError(f"train_subset must be 'full' or 1..{len(records)}, got {size!r}")
+    groups: dict[int, list[dict]] = {}
+    for record in records:
+        groups.setdefault(record["meta"]["n_steps"], []).append(record)
+    keys = sorted(groups)
+    exact = {k: size * len(groups[k]) / len(records) for k in keys}
+    quota = {k: int(exact[k]) for k in keys}
+    for k in sorted(keys, key=lambda k: (exact[k] - quota[k], -k), reverse=True)[: size - sum(quota.values())]:
+        quota[k] += 1
+    chosen: list[dict] = []
+    for k in keys:
+        generator = torch.Generator().manual_seed(seed * 1000 + k)
+        order = torch.randperm(len(groups[k]), generator=generator)[: quota[k]].tolist()
+        chosen += [groups[k][i] for i in order]
+    return sorted(chosen, key=lambda r: r["idx"])
 
 
 class ProsQADataset(Dataset):

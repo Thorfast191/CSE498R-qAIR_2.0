@@ -1,0 +1,6 @@
+# B2: softmax GPT with explicit chain of thought (cot). P2 baseline, 3 seeds.
+#   python -m qair.train configs/experiments/B2.yaml seed=0
+_base_: [../base.yaml, ../data/prosqa.yaml, ../model/softmax_gpt.yaml]
+exp_id: B2
+data:
+  fmt: cot

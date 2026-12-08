@@ -1,0 +1,159 @@
+"""Tests for the training loop: exact resume, exact gradient accumulation, schedule,
+weight-decay groups, early stopping and the final run records (CPU, fake data)."""
+from __future__ import annotations
+
+import copy
+import json
+import math
+from pathlib import Path
+
+import pytest
+import torch
+
+from qair.config import Config, validate
+from qair.models.registry import build_model
+from qair.models.softmax_gpt import SoftmaxAttention
+from qair.paths import resolve_paths
+from qair.train import Trainer, epoch_batches, is_better, lr_at, param_groups, train
+from qair.utils.ckpt import load_checkpoint
+from qair.utils.logging import read_csv
+from qair.utils.params import count_real_params
+
+COMPARED = ("step", "epoch", "loss", "lr", "grad_norm")  # timing columns naturally differ
+
+
+def tiny_cfg(fake_cfg: Config, root: Path, **train_kw) -> Config:
+    """A 2-layer, d_model=16 softmax GPT on the 4 fake training problems: batch 2, so
+    2 steps per epoch, 4 epochs = 8 steps, evaluating on valid after every epoch."""
+    cfg = copy.deepcopy(fake_cfg)
+    cfg.exp_id = "tiny"
+    cfg.paths.root = str(root)
+    cfg.model.n_qubits, cfg.model.n_heads, cfg.model.n_layers = 3, 2, 2
+    t = cfg.train
+    t.batch_size, t.max_epochs, t.warmup_steps, t.lr, t.log_every, t.patience = 2, 4, 2, 1e-2, 1, "off"
+    for key, value in train_kw.items():
+        setattr(t, key, value)
+    validate(cfg)
+    return cfg
+
+
+def results(cfg: Config) -> Path:
+    return resolve_paths(cfg.paths).results / cfg.run_name
+
+
+def checkpoint(cfg: Config, name: str) -> dict:
+    return load_checkpoint(resolve_paths(cfg.paths).run_dir(cfg.run_name) / name)
+
+
+@pytest.mark.parametrize("stop_at", [2, 3])  # 2: at an epoch boundary, before its eval; 3: mid-epoch
+def test_resumed_training_is_bit_identical_to_uninterrupted(fake_cfg, tmp_path, stop_at) -> None:
+    straight = tiny_cfg(fake_cfg, tmp_path / "a")
+    final_a = train(straight, quiet=True)
+
+    interrupted = tiny_cfg(fake_cfg, tmp_path / "b", stop_after_steps=stop_at)
+    assert interrupted.run_name == straight.run_name          # session settings are not hashed
+    paused = train(interrupted, quiet=True)
+    assert paused == {"status": "paused", "run_name": straight.run_name, "step": stop_at}
+    assert checkpoint(interrupted, "last.pt")["step"] == stop_at
+    final_b = train(tiny_cfg(fake_cfg, tmp_path / "b"), quiet=True)   # same command, resumes
+
+    rows = lambda cfg, name: [{k: r[k] for k in COMPARED if k in r}  # noqa: E731
+                              for r in read_csv(results(cfg) / name)]
+    assert len(rows(straight, "train_log.csv")) == 8
+    assert rows(straight, "train_log.csv") == rows(interrupted, "train_log.csv")
+    eval_cols = lambda cfg: [(r["step"], r["acc"], r["lm_loss"], r["nll2"])  # noqa: E731
+                             for r in read_csv(results(cfg) / "eval_log.csv")]
+    assert len(eval_cols(straight)) == 4 and eval_cols(straight) == eval_cols(interrupted)
+    for name in ("last.pt", "best.pt"):
+        a, b = checkpoint(straight, name)["model"], checkpoint(interrupted, name)["model"]
+        assert all(torch.equal(a[k], b[k]) for k in a), name
+    opt_a, opt_b = checkpoint(straight, "last.pt")["optimizer"], checkpoint(interrupted, "last.pt")["optimizer"]
+    assert all(torch.equal(opt_a["state"][i]["exp_avg_sq"], opt_b["state"][i]["exp_avg_sq"]) for i in opt_a["state"])
+    assert final_a["metrics"] == final_b["metrics"] and final_a["best"] == final_b["best"]
+
+
+def test_gradient_accumulation_is_exact(fake_cfg, tmp_path) -> None:
+    """One update on a batch of 4 (different lengths, so different padding) gives the same
+    loss and weights whether it runs as 1 micro-batch of 4 or 4 micro-batches of 1."""
+    whole = Trainer(tiny_cfg(fake_cfg, tmp_path / "a", batch_size=4), quiet=True)
+    parts = Trainer(tiny_cfg(fake_cfg, tmp_path / "b", batch_size=4, micro_batch_size=1), quiet=True)
+    assert len({len(whole.data.train[i]["input_ids"]) for i in range(4)}) > 1
+    a, b = whole.train_step([0, 1, 2, 3]), parts.train_step([0, 1, 2, 3])
+    assert a["loss"] == pytest.approx(b["loss"], rel=1e-6)
+    assert a["grad_norm"] == pytest.approx(b["grad_norm"], rel=1e-5)
+    for (name, p), q in zip(whole.model.named_parameters(), parts.model.parameters()):
+        assert torch.allclose(p, q, atol=1e-6), name
+
+
+def test_data_order_is_a_function_of_seed_and_epoch() -> None:
+    assert epoch_batches(0, 3, 10, 4) == epoch_batches(0, 3, 10, 4)
+    assert epoch_batches(0, 3, 10, 4) != epoch_batches(0, 4, 10, 4)
+    assert epoch_batches(0, 3, 10, 4) != epoch_batches(1, 3, 10, 4)
+    batches = epoch_batches(0, 0, 10, 4)
+    assert [len(b) for b in batches] == [4, 4, 2] and sorted(sum(batches, [])) == list(range(10))
+
+
+def test_learning_rate_schedule() -> None:
+    lr = lambda s: lr_at(s, base_lr=1.0, warmup=10, total=110, min_ratio=0.1)  # noqa: E731
+    assert lr(0) == pytest.approx(0.1) and lr(9) == pytest.approx(1.0)
+    assert lr(10) == pytest.approx(1.0) and lr(60) == pytest.approx(0.55)
+    assert lr(110) == pytest.approx(0.1) and lr(500) == pytest.approx(0.1)
+    after = [lr(s) for s in range(10, 111)]
+    assert all(x >= y for x, y in zip(after, after[1:]))
+
+
+def test_weight_decay_only_on_matrices_and_embeddings() -> None:
+    from qair.config import ModelConfig
+    model = build_model(ModelConfig(n_qubits=3, n_heads=2, n_layers=2, max_len=16), 20)
+    decay, other = param_groups(model, 0.1)
+    decay_ids = {id(p) for p in decay["params"]}
+    assert id(model.tok.weight) in decay_ids and id(model.pos.weight) in decay_ids
+    assert id(model.blocks[0].mlp.fc.weight) in decay_ids
+    attn = model.blocks[0].attn
+    assert isinstance(attn, SoftmaxAttention)
+    no_decay = {id(p) for p in other["params"]}
+    for p in (attn.log_temperature, attn.qkv.bias, model.ln_f.weight, model.blocks[0].ln1.bias):
+        assert id(p) in no_decay
+    assert other["weight_decay"] == 0.0
+    assert len(decay_ids) + len(no_decay) == len(list(model.parameters()))
+
+
+def test_ties_in_accuracy_are_broken_by_loss() -> None:
+    assert is_better(0.6, 9.0, 0.5, 1.0)
+    assert is_better(0.5, 0.9, 0.5, 1.0) and not is_better(0.5, 1.1, 0.5, 1.0)
+    assert not is_better(0.4, 0.1, 0.5, 1.0)
+
+
+def test_early_stopping_with_patience(fake_cfg, tmp_path) -> None:
+    """lr = 0: nothing improves after the first evaluation, so patience 1 stops after 2."""
+    cfg = tiny_cfg(fake_cfg, tmp_path, lr=0.0, patience=1, max_epochs=10)
+    record = train(cfg, quiet=True)
+    assert record["status"] == "early_stopped" and record["epochs"] == 2 and record["best"]["epoch"] == 1
+
+
+def test_finished_run_records_and_is_not_retrained(fake_cfg, tmp_path) -> None:
+    cfg = tiny_cfg(fake_cfg, tmp_path)
+    record = train(cfg, quiet=True)
+    assert record["status"] == "completed" and record["steps"] == 8
+    assert set(record["metrics"]) == {"valid", "test"}
+    assert record["params_real"] == count_real_params(Trainer(cfg, quiet=True).model)
+    assert set(record["metrics"]["test"]["shots"]) == {"1", "10", "100", "1000"}
+    ledger = resolve_paths(cfg.paths).results / "runs.jsonl"
+    assert len(ledger.read_text().splitlines()) == 1
+    assert json.loads(ledger.read_text())["run_name"] == cfg.run_name
+    for name in ("train_log.csv", "eval_log.csv", "epoch_log.csv", "predictions_valid.csv",
+                 "predictions_test.csv", "final.json"):
+        assert (results(cfg) / name).exists(), name
+    epochs = read_csv(results(cfg) / "epoch_log.csv")
+    assert len(epochs) == 4 and all(math.isfinite(float(r["est_full_min"])) for r in epochs)
+
+    again = train(cfg, quiet=True)                       # same command: nothing is retrained
+    assert again["finished_at"] == record["finished_at"]
+    assert len(ledger.read_text().splitlines()) == 1
+
+
+def test_target_accuracy_stops_the_smoke_style_run(fake_cfg, tmp_path) -> None:
+    cfg = tiny_cfg(fake_cfg, tmp_path, eval_split="train", target_acc=0.0)
+    record = train(cfg, quiet=True)
+    assert record["status"] == "target_reached" and record["epochs"] == 1
+    assert set(record["metrics"]) == {"train", "test"}

@@ -1,6 +1,7 @@
 # Shared defaults for every experiment (CLAUDE.md section 7).
 # Other YAML files inherit from this one with `_base_: [relative/path.yaml, ...]`.
 # Any key can be overridden on the command line: `python -m qair.<module> cfg.yaml train.lr=1e-3`.
+# A test checks that these values equal the dataclass defaults in src/qair/config.py.
 
 exp_id: debug
 seed: 0
@@ -11,18 +12,45 @@ paths:
 
 data:
   name: prosqa
+  fmt: no_cot           # no_cot | cot
+  train_subset: full    # full | <integer> (stratified by number of steps, fixed subset seed)
 
 model:
   name: softmax_gpt
-  d_model: 256
+  n_qubits: 6           # 3..7; d_head = 2**n_qubits, d_model = n_heads * d_head (all models)
   n_heads: 4
   n_layers: 4
   max_len: 512
+  mlp_hidden: null      # null -> 4 * d_model
+  dropout: 0.0
+  circuit_layers: 4     # 1..8, circuit gates only (Phase 3)
+  think_steps: 0        # 0 | 2 | 4 | 8 (Phase 3); must be 0 for softmax_gpt
 
 train:
   lr: 3.0e-4
+  betas: [0.9, 0.95]
   warmup_steps: 500
+  min_lr_ratio: 0.1
   weight_decay: 0.1
-  batch_size: 64
+  batch_size: 64        # effective batch, the same for every model
+  micro_batch_size: null
   grad_clip: 1.0
+  max_epochs: 50
+  patience: 10          # evaluations, or "off"
+  eval_every: null      # null = end of every epoch
+  ckpt_every: null      # null = end of every epoch
+  eval_split: valid
+  target_acc: null
+  amp: true
+  log_every: 10
+  max_minutes: null
+  stop_after_steps: null
   wandb: false
+
+eval:
+  split: test
+  batch_size: 64
+  max_cot_tokens: 128
+  max_answer_tokens: 16
+  shots: [1, 10, 100, 1000]
+  shot_repeats: 5

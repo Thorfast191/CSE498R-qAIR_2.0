@@ -98,6 +98,7 @@ qair-v2/
 │   ├── layers/
 │   │   └── quantum_block.py    # ALREADY WRITTEN (see section 6). Extend, don't rewrite.
 │   ├── models/
+│   │   ├── skeleton.py         # shared GPT skeleton: embeddings, pre-LN blocks, MLP, head slot
 │   │   ├── softmax_gpt.py      # standard GPT-2-style baseline, same skeleton
 │   │   ├── quantum_gpt.py      # built from layers/quantum_block.py
 │   │   └── registry.py         # build_model(cfg)
@@ -105,6 +106,7 @@ qair-v2/
 │   │   └── coconut.py          # added in Phase 5
 │   ├── train.py                # training loop, checkpoint/resume, eval every N steps
 │   ├── eval.py                 # test-set accuracy + per-difficulty breakdown
+│   ├── report.py               # status, timing and final metrics of one run (read-only)
 │   ├── analysis/
 │   │   ├── probe_frontier.py   # Phase 6 mechanism analysis
 │   │   └── interference.py
@@ -286,11 +288,20 @@ Resolved decisions (2026-12-08):
 - Eval protocol confirmed (section 5). ProntoQA is a P2 dataset. Q1-think is P2, and
   Phase 3 builds its hook with K = 0 as the default.
 
-Open questions:
-1. Q1-think needs a "no latent feedback" control, or it repeats the Coconut result that
-   "Illusion of Superposition" criticises: Q1 with K learned pause embeddings
-   (same K, same compute, no fed-back state). Add it next to Q1-think?
-2. Which models run on ProntoQA beyond Q1-circuit and A1 (e.g. B1 and A5 for scale)?
+- Q1-pause (P2) is the no-feedback control for Q1-think: same K, same compute, learned pause
+  embeddings, no fed-back state. **Q1-think vs Q1-pause is the key comparison of the
+  latent-thinking chapter.**
+- ProntoQA runs Q1-circuit, A1, B1 and A5 (3 seeds each); A7 is optional there.
+- A7-int (P2, Phase 3 or later): A7's hard top-1 collapse after every layer (renormalised,
+  phase kept), but the answer is a learned weighted combination of per-layer 2-candidate
+  distributions (softmax-normalised layer weights, one small readout per layer). Log the
+  learned layer weights. A7 itself stays unchanged as the clean P1 control. Key comparison:
+  Q1-circuit vs A7-int (superposition vs combining many committed decisions, like CoT
+  self-consistency voting).
+- Initialisation: GPT-2 style (normal, std 0.02; residual output projections scaled by
+  1/√(2·n_layers)) applies to the **shared skeleton only** (embeddings, MLPs). The
+  attention modules and heads initialise themselves; quantum-specific parameters (phase
+  layer, circuit angles, sharpness β) keep their own initialisation in Phase 3.
 
 ## 7. Experiment matrix (all on ProsQA, 3 seeds each)
 
@@ -305,7 +316,9 @@ Open questions:
 | B2 | softmax GPT, `cot` | explicit CoT baseline | | P2 |
 | Q2 | quantum GPT (circuit), `cot` | quantum model with explicit CoT | | P2 |
 | Q1-think | Q1-circuit with K ∈ {0, 2, 4, 8} latent think steps (section 6, item 7) | deferred measurement across steps; decided after P1 results | | P2 |
-| ProntoQA | the second dataset (negated rules) | key comparison: the Q1 vs A1 gap on ProntoQA vs ProsQA | | P2 |
+| Q1-pause | Q1-circuit with K learned pause embeddings, no fed-back state (same K, same compute) | no-feedback control; Q1-think vs Q1-pause is the key latent-thinking comparison | Q1-think | P2 |
+| A7-int | A7 whose answer combines the per-layer 2-candidate distributions with learned softmax layer weights (one small readout per layer) | "many committed decisions" (like self-consistency voting) vs superposition; log the layer weights | Q1-circuit | P2 |
+| ProntoQA | the second dataset (negated rules): Q1-circuit, A1, B1, A5 (3 seeds each; A7 optional) | key comparison: the Q1 vs A1 gap on ProntoQA vs ProsQA | | P2 |
 | Q1-dense-reim | Q1-dense with the [Re, Im] readout | optional readout variant (not an ablation, not matched) | | P3 |
 | Q3 | Q1-circuit + PennyLane circuit output head (6 qubits, `StronglyEntanglingLayers`, simulated; 2-way loss) | hybrid circuit head; compared mainly against A6 | | P3 |
 | A6 | Q3 with the PennyLane head replaced by a classical head (same 2-way loss) | classical twin of Q3 | Q3 | P3 |
@@ -314,7 +327,7 @@ Open questions:
 | A4 | Q1-circuit with `born_head=False` (Linear(d,2d) → Linear(2d,V)) | softmax output head | Q1-circuit | P3 |
 | B3 | Coconut-style continuous thought | Phase 5; reimplement minimally or wrap official code | | P3 |
 | B4 | B3 without latent feedback | the "Illusion of Superposition" control | | P3 |
-| S* | Q1-circuit sweeps: d_head ∈ {16, 32, 64}, layers ∈ {2, 4, 6} | scaling | | P3 |
+| S* | Q1-circuit sweeps: `n_qubits` ∈ {4, 5, 6} (d_head 16/32/64, with d_model = n_heads·d_head), layers ∈ {2, 4, 6} | scaling | | P3 |
 
 Run P1 first, then P2, then P3. With A1 defined as Born(|a|), Q1 = Born(a), A1 = Born(|a|)
 and A3 = softmax(β·√dh·|a|) form a clean set: Q1 vs A1 isolates phase, A1 vs A3 isolates
@@ -322,11 +335,40 @@ the normalisation. "Matched to" means within ±1% real DOF, enforced by a test.
 A5 may need a *narrower* MLP than B1: Q1-circuit's attention has fewer parameters than
 standard attention, so the exact width depends on the vocab size (computed in Phase 3).
 
-Defaults: d_model = 256, heads = 4, layers = 4, AdamW lr = 3e-4, warmup = 500 steps,
-cosine decay, weight decay = 0.1, batch size as large as fits on a T4, gradient clipping 1.0.
-Early stopping on validation accuracy, ties broken by validation loss (the valid set is
-small, so one example moves accuracy by about 0.3%). Pick the best checkpoint on **valid**,
-report on **test** once.
+Defaults: n_qubits = 6 (so d_head = 64 and d_model = 256), heads = 4, layers = 4,
+dropout = 0, AdamW lr = 3e-4 with betas (0.9, 0.95), warmup = 500 steps, then cosine decay
+to 10% of the lr, weight decay = 0.1 on weight matrices and embeddings only, gradient
+clipping 1.0. **Effective batch size 64 for every model**; models that don't fit in memory
+use gradient accumulation (`train.micro_batch_size`), with the loss normalised over the
+whole effective batch so accumulation is exact. At most 50 epochs, evaluation once per epoch,
+early stopping on validation accuracy with patience 10 evaluations, ties broken by
+validation loss (the valid set is small, so one example moves accuracy by about 0.3%).
+Pick the best checkpoint on **valid**, report on **test** once.
+
+### User-adjustable settings (config keys and CLI overrides, validated)
+
+| Key | Values | Default | Notes |
+|-----|--------|---------|-------|
+| `data.train_subset` | `full` or an integer | `full` | Stratified by number of steps, with a fixed subset seed, so every run and seed sees the same subset. Validation and test always stay full. |
+| `train.max_epochs` | integer ≥ 1 | 50 | |
+| `train.patience` | integer ≥ 1 or `off` | 10 | counted in evaluations |
+| `seed` | integer ≥ 0 | 0 | |
+| `model.n_qubits` | 3–7 | 6 | d_head = 2^n_qubits and d_model = n_heads·d_head for **all** models (B1/A5 included), so comparisons stay matched. A5's MLP width is recomputed for parameter matching at any n_qubits. In every run name. |
+| `model.circuit_layers` | 1–8 | 4 | circuit gates only; ignored by the softmax models and left out of their run name and config hash |
+| `model.think_steps` | 0, 2, 4, 8 | 0 | implemented in Phase 3; must be 0 for the softmax models and left out of their run name and config hash |
+
+Run names include these settings plus a short config hash:
+`{exp_id}_q{n_qubits}c{circuit_layers}k{think_steps}_n{train_subset}_e{max_epochs}p{patience}_{hash6}_s{seed}`.
+Settings a model doesn't use are left out of its run name and config hash, so the softmax
+models (B1, B2, A5) are named `{exp_id}_q{n_qubits}_n{train_subset}_e{max_epochs}p{patience}_{hash6}_s{seed}`
+(e.g. `B1_q6_nfull_e50p10_<hash6>_s0`). `n_qubits` is in every run name, since it sets the
+width of every model. Which model ignores which settings is listed in one place,
+`qair.config.UNUSED_MODEL_SETTINGS`; a model not listed there keeps them all.
+The config hash covers everything that changes what is trained. It leaves out the seed
+(which is in the name), paths, evaluation-only settings, session-only settings
+(`max_minutes`, `stop_after_steps`, `log_every`, `micro_batch_size`, `ckpt_every`, `wandb`)
+and the model settings the model ignores. So runs with different settings never share a
+checkpoint folder, and re-running the same command resumes the same run.
 
 ## 8. Training infrastructure requirements
 
@@ -339,7 +381,9 @@ report on **test** once.
   that resumed training gives identical loss to uninterrupted training for a few steps on CPU.
   Mid-epoch resume needs a reproducible data order: shuffle each epoch with a generator
   seeded by (seed, epoch) and skip the batches already consumed.
-- Run name: `{exp_id}_s{seed}`.
+- Run name: see "User-adjustable settings" in section 7 (settings, hash and seed in the
+  name). The learning-rate schedule is a pure function of the global step, so the step
+  is its whole state.
 - **Logging:** append one JSON line per run with final metrics to `results/runs.jsonl`.
   Per-step CSV logging. W&B is optional and off by default (`wandb=false`).
 - **Reproducibility:** `utils/seed.py` sets all seeds and cuDNN deterministic flags
@@ -369,19 +413,21 @@ report on **test** once.
    tokenizer, preprocess with cache, dataset/collate, tests.
 2. **Baseline:** `softmax_gpt.py` (with per-head temperature), `train.py`, `eval.py`
    (restricted two-candidate collapse with the section 5 protocol for every model, the
-   forced-ending rate, plus greedy exact match), checkpoint/resume. Ends with the CPU smoke
-   run (tiny config, overfit 32 examples to about 100%), the resume-equivalence test, a
-   ready-to-run Colab cell for a short B1 run on the T4, time-per-epoch logging, and an
-   estimate of the full B1 run time on a T4.
+   forced-ending rate, greedy exact match, and eval-only shot sampling, which doesn't depend
+   on the model), checkpoint/resume, the user-adjustable settings. Ends with the CPU smoke
+   run (d_model = 64, 2 layers, trained and evaluated on the same 100 training examples,
+   aiming for about 100%, run on CPU and timed), the resume-equivalence test,
+   `colab_driver.ipynb` with a "Run settings" form (default B1) that prints the exact command
+   before running it, time-per-epoch logging, and an estimate of the full B1 run time on a T4.
 3. **Quantum model:** all model changes in section 6. That means `quantum_gpt.py` via the
    registry, the fp32 autocast guard, circuit gates plus the PennyLane equivalence test,
    per-head sharpness β, the Pauli readout (unnormalised, plus ‖ψ‖²) for both gate types and
    the optional [Re, Im] variant, the coefficient-phase flag (A1), the matched A4 head,
-   early collapse (A7), eval-only shot sampling on the restricted collapse, and the Q3
-   PennyLane head (2 candidate outcomes) plus its classical twin A6. The model must
-   already support K latent think steps (K = 0 default, identical to Q1). Also the
+   early collapse (A7; A7-int in Phase 3 or later), and the Q3 PennyLane head (2 candidate
+   outcomes) plus its classical twin A6. The model must already support K latent think
+   steps (K = 0 default, identical to Q1) and the Q1-pause control. Also the
    parameter-match tests for every row of section 7, and a CPU smoke run that also overfits
-   32 examples.
+   100 training examples.
 4. **Colab:** `notebooks/colab_driver.ipynb`, `make_experiment_matrix.py` (P1/P2/P3 groups),
    `aggregate_results.py`, and a short README section "How to run on Colab".
    `scripts/bench_qdevices.py`, run on a Colab T4: compare `default.qubit` + torch +

@@ -1,0 +1,393 @@
+{
+  "nbformat": 4,
+  "nbformat_minor": 0,
+  "metadata": {
+    "colab": {
+      "provenance": [],
+      "gpuType": "T4",
+      "toc_visible": true,
+      "include_colab_link": true
+    },
+    "kernelspec": {
+      "name": "python3",
+      "display_name": "Python 3"
+    },
+    "language_info": {
+      "name": "python"
+    },
+    "accelerator": "GPU"
+  },
+  "cells": [
+    {
+      "cell_type": "markdown",
+      "metadata": {
+        "id": "view-in-github",
+        "colab_type": "text"
+      },
+      "source": [
+        "<a href=\"https://colab.research.google.com/github/Thorfast191/CSE498R-qAIR_2.0/blob/main/notebooks/Full_Run_B2_01\" target=\"_parent\"><img src=\"https://colab.research.google.com/assets/colab-badge.svg\" alt=\"Open In Colab\"/></a>"
+      ]
+    },
+    {
+      "cell_type": "markdown",
+      "metadata": {
+        "id": "aV-r8QdPX9IB"
+      },
+      "source": [
+        "# qAIR-v2 — Colab driver\n",
+        "\n",
+        "Quantum-inspired interference attention for multi-path reasoning (CSE499, NSU).\n",
+        "Everything here is a classical simulation with complex tensors; nothing runs on quantum hardware.\n",
+        "\n",
+        "This notebook is a **thin driver**: every cell calls `python -m qair.<module>` from the repo,\n",
+        "and all logic lives in `src/qair/`.\n",
+        "\n",
+        "**How to use**\n",
+        "1. *Runtime → Change runtime type → T4 GPU.*\n",
+        "2. Run cells 1–2 once per session (Drive, code, data).\n",
+        "3. In cell 3, pick the settings and run it. The cell prints the exact command first.\n",
+        "   If Colab disconnects, run cells 1 and 3 again with the **same settings**. The run resumes from\n",
+        "   `checkpoints/<run_name>/last.pt` (the run name encodes the settings and the seed).\n",
+        "4. Cell 4 shows the status, time per epoch and final metrics of the run selected in cell 3.\n",
+        "   After the first epoch the training log already prints the measured time per epoch and the\n",
+        "   estimated time of a full 50-epoch run.\n",
+        "\n",
+        "Checkpoints and results go to `MyDrive/qair/`. The processed data is copied to fast local disk\n",
+        "(`/content/qair_local`) at the start of each run."
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": 10,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "KvCo2ANKX9IE",
+        "outputId": "868a00fb-eabf-400a-a601-0ff5f4a33a2b"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "Drive already mounted at /content/drive; to attempt to forcibly remount, call drive.mount(\"/content/drive\", force_remount=True).\n",
+            "Saving everything to: /content/drive/MyDrive/qAIR_2.0/Full_Run_B2_01\n",
+            "/content/qair\n",
+            "  Installing build dependencies ... \u001b[?25l\u001b[?25hdone\n",
+            "  Checking if build backend supports build_editable ... \u001b[?25l\u001b[?25hdone\n",
+            "  Getting requirements to build editable ... \u001b[?25l\u001b[?25hdone\n",
+            "  Preparing editable metadata (pyproject.toml) ... \u001b[?25l\u001b[?25hdone\n",
+            "  Building editable for qair (pyproject.toml) ... \u001b[?25l\u001b[?25hdone\n",
+            "code: bb4bba1 Full run of B1 experiment (baseline transformer, no quantum yet) (2026-12-09)\n",
+            "Tesla T4, 15360 MiB\n"
+          ]
+        }
+      ],
+      "source": [
+        "#@title 1. Setup: mount Drive, get the code, install { display-mode: \"form\" }\n",
+        "BRANCH = \"main\"  #@param {type:\"string\"}\n",
+        "DRIVE_FOLDER = \"qAIR_2.0\"  #@param {type:\"string\"}\n",
+        "RUN_GROUP = \"Full_Run_B2_01\" # @param [\"Prototype_Run_B1_01\",\"Full_Run_B1_01\"] {\"allow-input\":true}\n",
+        "import os, sys\n",
+        "from google.colab import drive\n",
+        "drive.mount(\"/content/drive\")\n",
+        "\n",
+        "# MyDrive/qAIR_2.0/<run group>/  (created if missing)\n",
+        "DRIVE_ROOT = f\"/content/drive/MyDrive/{DRIVE_FOLDER}/{RUN_GROUP}\"\n",
+        "os.makedirs(DRIVE_ROOT, exist_ok=True)\n",
+        "print(\"Saving everything to:\", DRIVE_ROOT)\n",
+        "\n",
+        "REPO_URL = \"https://github.com/Thorfast191/CSE498R-qAIR_2.0.git\"\n",
+        "REPO_DIR = \"/content/qair\"\n",
+        "if os.path.isdir(f\"{REPO_DIR}/.git\"):\n",
+        "    !git -C {REPO_DIR} fetch -q origin {BRANCH} && git -C {REPO_DIR} checkout -q {BRANCH} && git -C {REPO_DIR} pull -q --ff-only origin {BRANCH}\n",
+        "else:\n",
+        "    !git clone -q -b {BRANCH} {REPO_URL} {REPO_DIR}\n",
+        "%cd {REPO_DIR}\n",
+        "!pip install -q -e .\n",
+        "\n",
+        "os.environ[\"QAIR_ROOT\"] = DRIVE_ROOT                 # data, cache, checkpoints, results\n",
+        "os.environ[\"QAIR_SCRATCH\"] = \"/content/qair_local\"   # fast local copy of the processed cache\n",
+        "!git log -1 --format=\"code: %h %s (%cd)\" --date=short\n",
+        "!nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || echo \"No GPU: Runtime -> Change runtime type -> T4 GPU\""
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": 11,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "kwOF3Gd7X9IF",
+        "outputId": "bba5e574-98f7-42c9-9a50-a9a8d2e411e8"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "built /content/drive/MyDrive/qAIR_2.0/Full_Run_B2_01/processed/prosqa_a3b86212e2.pt\n",
+            "key a3b86212e2  preprocess v1  source facebookresearch/coconut@27273cb\n",
+            "\n",
+            "vocab: 70 = 8 special + 62 words (train split only)\n",
+            "  . ? Alex Bob Carol Davis Eva Every Fae Gabriel Is Jack Max Oliver Polly Rex Sally Sam Stella Tom Wren a bompus boompus brimpus chorpus dumpus felpus fompus gerpus gorpus grimpus gwompus hilpus impus is jelpus jompus kerpus lempus lorpus numpus or quimpus rempus rompus rorpus scrompus shumpus sterpus storpus terpus timpus tumpus vumpus worpus wumpus yerpus yimpus yumpus zhorpus zumpus\n",
+            "\n",
+            "split   count     <unk> gold=1st opt  steps 3/4/5/6          nodes min/med/max  edges min/med/max\n",
+            "train   17886    0/4366k        49.7%  7140/7645/2541/560     14/23/28           15/36/63\n",
+            "valid     300    0/ 73k        48.0%  124/133/36/7           17/23/28           22/36/53\n",
+            "test      500    0/120k        52.0%  202/217/69/12          14/23/28           16/35/54\n",
+            "\n",
+            "leakage check, questions shared across splits: valid_in_train = 0, test_in_train = 0, test_in_valid = 0\n",
+            "\n",
+            "input length (tokens, incl. specials) vs model.max_len = 512:\n",
+            "  no_cot: train p50 224 / p95 282 / max 385 | valid p50 225 / p95 276 / max 319 | test p50 219 / p95 282 / max 327\n",
+            "  cot   : train p50 248 / p95 305 / max 404 | valid p50 250 / p95 302 / max 338 | test p50 244 / p95 305 / max 346\n"
+          ]
+        }
+      ],
+      "source": [
+        "#@title 2. Data: download ProsQA (pinned commit + SHA-256) and build the cache { display-mode: \"form\" }\n",
+        "# Only slow the first time; afterwards it verifies the hashes and loads the cache from Drive.\n",
+        "!python -m qair.data.preprocess"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": 12,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "c-oB09G5X9IG",
+        "outputId": "6d8ed132-db2c-4ef6-89c8-108dcbeef3aa"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "B2: normal transformer, no qubits. Size n=6: head 64, width 256.\n",
+            "Command:\n",
+            "  python -m qair.train configs/experiments/B2.yaml seed=0 data.train_subset=full train.max_epochs=50 train.patience=off model.n_qubits=6 model.circuit_layers=4 model.think_steps=0\n",
+            "\n",
+            "run B2_q6_nfull_e50poff_8c8c18_s0: starting a new run\n",
+            "  device cuda (Tesla T4), amp=True, torch 2.14.1+cu130, python 3.13.16\n",
+            "  model softmax_gpt: d_model=256 (n_qubits=6), layers=4, heads=4, 3,326,550 real parameters\n",
+            "  data prosqa/cot: train 17886 (subset=full), eval on valid (300)\n",
+            "  batch 64 (micro 64), 280 steps/epoch, max 50 epochs = 14000 steps, patience off\n",
+            "  checkpoints -> /content/drive/MyDrive/qAIR_2.0/Full_Run_B2_01/checkpoints/B2_q6_nfull_e50poff_8c8c18_s0\n",
+            "/usr/local/lib/python3.13/dist-packages/torch/autograd/graph.py:1072: UserWarning: Memory Efficient attention defaults to a non-deterministic algorithm. To explicitly enable determinism call torch.use_deterministic_algorithms(True, warn_only=False). (Triggered internally at /__w/pytorch/pytorch/aten/src/ATen/native/transformers/cuda/attention_backward.cu:910.)\n",
+            "  return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass\n",
+            "epoch 1/50 | step 280 | train 18.1 s (244,916 tok/s), eval 12.7 s | loss 1.7570 | valid acc 0.490 lm 1.197 (best 0.490 @ epoch 1, 0/off) | 30.8 s/epoch -> full 50-epoch run ~25.7 min, this run <= 25.2 min left\n",
+            "epoch 2/50 | step 560 | train 18.0 s (246,268 tok/s), eval 2.3 s | loss 1.0890 | valid acc 0.483 lm 0.904 (best 0.490 @ epoch 1, 1/off) | 20.4 s/epoch -> full 50-epoch run ~17.0 min, this run <= 16.3 min left\n",
+            "epoch 3/50 | step 840 | train 18.8 s (236,157 tok/s), eval 2.5 s | loss 0.5625 | valid acc 0.557 lm 0.477 (best 0.557 @ epoch 3, 0/off) | 21.3 s/epoch -> full 50-epoch run ~17.7 min, this run <= 16.7 min left\n",
+            "epoch 4/50 | step 1120 | train 20.5 s (216,394 tok/s), eval 2.6 s | loss 0.4725 | valid acc 0.530 lm 0.458 (best 0.557 @ epoch 3, 1/off) | 23.1 s/epoch -> full 50-epoch run ~19.3 min, this run <= 17.7 min left\n",
+            "epoch 5/50 | step 1400 | train 20.4 s (217,706 tok/s), eval 2.4 s | loss 0.4548 | valid acc 0.487 lm 0.444 (best 0.557 @ epoch 3, 2/off) | 22.8 s/epoch -> full 50-epoch run ~19.0 min, this run <= 17.1 min left\n",
+            "epoch 6/50 | step 1680 | train 21.5 s (206,857 tok/s), eval 2.5 s | loss 0.4274 | valid acc 0.507 lm 0.425 (best 0.557 @ epoch 3, 3/off) | 23.9 s/epoch -> full 50-epoch run ~19.9 min, this run <= 17.5 min left\n",
+            "epoch 7/50 | step 1960 | train 21.0 s (211,286 tok/s), eval 2.4 s | loss 0.4035 | valid acc 0.473 lm 0.407 (best 0.557 @ epoch 3, 4/off) | 23.4 s/epoch -> full 50-epoch run ~19.5 min, this run <= 16.8 min left\n",
+            "epoch 8/50 | step 2240 | train 20.7 s (214,830 tok/s), eval 2.8 s | loss 0.3844 | valid acc 0.510 lm 0.390 (best 0.557 @ epoch 3, 5/off) | 23.4 s/epoch -> full 50-epoch run ~19.5 min, this run <= 16.4 min left\n",
+            "epoch 9/50 | step 2520 | train 21.4 s (207,219 tok/s), eval 2.5 s | loss 0.3690 | valid acc 0.500 lm 0.386 (best 0.557 @ epoch 3, 6/off) | 23.9 s/epoch -> full 50-epoch run ~19.9 min, this run <= 16.3 min left\n",
+            "epoch 10/50 | step 2800 | train 20.5 s (216,316 tok/s), eval 2.4 s | loss 0.3574 | valid acc 0.483 lm 0.383 (best 0.557 @ epoch 3, 7/off) | 22.9 s/epoch -> full 50-epoch run ~19.1 min, this run <= 15.3 min left\n",
+            "epoch 11/50 | step 3080 | train 20.8 s (213,298 tok/s), eval 2.3 s | loss 0.3447 | valid acc 0.490 lm 0.379 (best 0.557 @ epoch 3, 8/off) | 23.1 s/epoch -> full 50-epoch run ~19.3 min, this run <= 15.0 min left\n",
+            "epoch 12/50 | step 3360 | train 21.5 s (205,939 tok/s), eval 2.4 s | loss 0.3339 | valid acc 0.437 lm 0.378 (best 0.557 @ epoch 3, 9/off) | 23.9 s/epoch -> full 50-epoch run ~19.9 min, this run <= 15.2 min left\n",
+            "epoch 13/50 | step 3640 | train 21.0 s (211,781 tok/s), eval 2.7 s | loss 0.3215 | valid acc 0.547 lm 0.380 (best 0.557 @ epoch 3, 10/off) | 23.6 s/epoch -> full 50-epoch run ~19.7 min, this run <= 14.6 min left\n",
+            "epoch 14/50 | step 3920 | train 20.7 s (213,976 tok/s), eval 2.6 s | loss 0.3100 | valid acc 0.507 lm 0.384 (best 0.557 @ epoch 3, 11/off) | 23.3 s/epoch -> full 50-epoch run ~19.4 min, this run <= 14.0 min left\n",
+            "epoch 15/50 | step 4200 | train 20.7 s (214,708 tok/s), eval 2.5 s | loss 0.2971 | valid acc 0.493 lm 0.389 (best 0.557 @ epoch 3, 12/off) | 23.2 s/epoch -> full 50-epoch run ~19.3 min, this run <= 13.5 min left\n",
+            "epoch 16/50 | step 4480 | train 20.9 s (212,476 tok/s), eval 2.8 s | loss 0.2824 | valid acc 0.530 lm 0.396 (best 0.557 @ epoch 3, 13/off) | 23.7 s/epoch -> full 50-epoch run ~19.8 min, this run <= 13.4 min left\n",
+            "epoch 17/50 | step 4760 | train 20.8 s (213,440 tok/s), eval 2.5 s | loss 0.2661 | valid acc 0.463 lm 0.413 (best 0.557 @ epoch 3, 14/off) | 23.2 s/epoch -> full 50-epoch run ~19.4 min, this run <= 12.8 min left\n",
+            "epoch 18/50 | step 5040 | train 21.9 s (202,887 tok/s), eval 2.4 s | loss 0.2474 | valid acc 0.473 lm 0.421 (best 0.557 @ epoch 3, 15/off) | 24.3 s/epoch -> full 50-epoch run ~20.2 min, this run <= 12.9 min left\n",
+            "epoch 19/50 | step 5320 | train 21.8 s (203,183 tok/s), eval 2.8 s | loss 0.2268 | valid acc 0.453 lm 0.439 (best 0.557 @ epoch 3, 16/off) | 24.6 s/epoch -> full 50-epoch run ~20.5 min, this run <= 12.7 min left\n",
+            "epoch 20/50 | step 5600 | train 21.0 s (211,268 tok/s), eval 2.6 s | loss 0.2040 | valid acc 0.490 lm 0.473 (best 0.557 @ epoch 3, 17/off) | 23.6 s/epoch -> full 50-epoch run ~19.7 min, this run <= 11.8 min left\n",
+            "epoch 21/50 | step 5880 | train 21.5 s (206,874 tok/s), eval 2.9 s | loss 0.1803 | valid acc 0.473 lm 0.496 (best 0.557 @ epoch 3, 18/off) | 24.4 s/epoch -> full 50-epoch run ~20.3 min, this run <= 11.8 min left\n",
+            "epoch 22/50 | step 6160 | train 21.5 s (206,236 tok/s), eval 2.9 s | loss 0.1551 | valid acc 0.483 lm 0.527 (best 0.557 @ epoch 3, 19/off) | 24.4 s/epoch -> full 50-epoch run ~20.4 min, this run <= 11.4 min left\n",
+            "epoch 23/50 | step 6440 | train 20.8 s (213,640 tok/s), eval 2.9 s | loss 0.1312 | valid acc 0.523 lm 0.564 (best 0.557 @ epoch 3, 20/off) | 23.7 s/epoch -> full 50-epoch run ~19.8 min, this run <= 10.7 min left\n",
+            "epoch 24/50 | step 6720 | train 20.7 s (214,085 tok/s), eval 2.8 s | loss 0.1106 | valid acc 0.480 lm 0.608 (best 0.557 @ epoch 3, 21/off) | 23.6 s/epoch -> full 50-epoch run ~19.6 min, this run <= 10.2 min left\n",
+            "epoch 25/50 | step 7000 | train 21.0 s (211,435 tok/s), eval 3.1 s | loss 0.0925 | valid acc 0.517 lm 0.657 (best 0.557 @ epoch 3, 22/off) | 24.0 s/epoch -> full 50-epoch run ~20.0 min, this run <= 10.0 min left\n",
+            "epoch 26/50 | step 7280 | train 21.5 s (205,963 tok/s), eval 2.8 s | loss 0.0782 | valid acc 0.557 lm 0.696 (best 0.557 @ epoch 3, 23/off) | 24.3 s/epoch -> full 50-epoch run ~20.3 min, this run <= 9.7 min left\n",
+            "epoch 27/50 | step 7560 | train 20.9 s (212,768 tok/s), eval 3.1 s | loss 0.0670 | valid acc 0.520 lm 0.730 (best 0.557 @ epoch 3, 24/off) | 23.9 s/epoch -> full 50-epoch run ~20.0 min, this run <= 9.2 min left\n",
+            "epoch 28/50 | step 7840 | train 21.4 s (207,042 tok/s), eval 3.2 s | loss 0.0586 | valid acc 0.530 lm 0.758 (best 0.557 @ epoch 3, 25/off) | 24.6 s/epoch -> full 50-epoch run ~20.5 min, this run <= 9.0 min left\n",
+            "epoch 29/50 | step 8120 | train 21.0 s (211,284 tok/s), eval 2.8 s | loss 0.0523 | valid acc 0.500 lm 0.813 (best 0.557 @ epoch 3, 26/off) | 23.8 s/epoch -> full 50-epoch run ~19.8 min, this run <= 8.3 min left\n",
+            "epoch 30/50 | step 8400 | train 20.6 s (215,909 tok/s), eval 3.1 s | loss 0.0460 | valid acc 0.460 lm 0.814 (best 0.557 @ epoch 3, 27/off) | 23.7 s/epoch -> full 50-epoch run ~19.8 min, this run <= 7.9 min left\n",
+            "epoch 31/50 | step 8680 | train 20.6 s (215,450 tok/s), eval 3.3 s | loss 0.0414 | valid acc 0.513 lm 0.853 (best 0.557 @ epoch 3, 28/off) | 23.9 s/epoch -> full 50-epoch run ~20.0 min, this run <= 7.6 min left\n",
+            "epoch 32/50 | step 8960 | train 21.1 s (210,465 tok/s), eval 3.3 s | loss 0.0369 | valid acc 0.563 lm 0.873 (best 0.563 @ epoch 32, 0/off) | 24.3 s/epoch -> full 50-epoch run ~20.3 min, this run <= 7.3 min left\n",
+            "epoch 33/50 | step 9240 | train 21.9 s (202,808 tok/s), eval 3.2 s | loss 0.0331 | valid acc 0.483 lm 0.893 (best 0.563 @ epoch 32, 1/off) | 25.0 s/epoch -> full 50-epoch run ~20.9 min, this run <= 7.1 min left\n",
+            "epoch 34/50 | step 9520 | train 20.7 s (214,703 tok/s), eval 3.3 s | loss 0.0283 | valid acc 0.483 lm 0.936 (best 0.563 @ epoch 32, 2/off) | 24.0 s/epoch -> full 50-epoch run ~20.0 min, this run <= 6.4 min left\n",
+            "epoch 35/50 | step 9800 | train 21.7 s (204,590 tok/s), eval 3.3 s | loss 0.0247 | valid acc 0.500 lm 0.947 (best 0.563 @ epoch 32, 3/off) | 25.0 s/epoch -> full 50-epoch run ~20.8 min, this run <= 6.2 min left\n",
+            "epoch 36/50 | step 10080 | train 21.8 s (203,962 tok/s), eval 3.1 s | loss 0.0214 | valid acc 0.550 lm 0.949 (best 0.563 @ epoch 32, 4/off) | 24.9 s/epoch -> full 50-epoch run ~20.8 min, this run <= 5.8 min left\n",
+            "epoch 37/50 | step 10360 | train 20.7 s (214,095 tok/s), eval 3.2 s | loss 0.0178 | valid acc 0.497 lm 0.993 (best 0.563 @ epoch 32, 5/off) | 23.9 s/epoch -> full 50-epoch run ~19.9 min, this run <= 5.2 min left\n",
+            "epoch 38/50 | step 10640 | train 20.6 s (215,870 tok/s), eval 3.1 s | loss 0.0151 | valid acc 0.503 lm 0.995 (best 0.563 @ epoch 32, 6/off) | 23.6 s/epoch -> full 50-epoch run ~19.7 min, this run <= 4.7 min left\n",
+            "epoch 39/50 | step 10920 | train 20.4 s (217,410 tok/s), eval 3.4 s | loss 0.0127 | valid acc 0.533 lm 1.029 (best 0.563 @ epoch 32, 7/off) | 23.8 s/epoch -> full 50-epoch run ~19.8 min, this run <= 4.4 min left\n",
+            "epoch 40/50 | step 11200 | train 20.5 s (216,337 tok/s), eval 3.2 s | loss 0.0100 | valid acc 0.507 lm 1.043 (best 0.563 @ epoch 32, 8/off) | 23.8 s/epoch -> full 50-epoch run ~19.8 min, this run <= 4.0 min left\n",
+            "epoch 41/50 | step 11480 | train 20.8 s (213,450 tok/s), eval 3.2 s | loss 0.0085 | valid acc 0.547 lm 1.051 (best 0.563 @ epoch 32, 9/off) | 24.0 s/epoch -> full 50-epoch run ~20.0 min, this run <= 3.6 min left\n",
+            "epoch 42/50 | step 11760 | train 20.9 s (212,221 tok/s), eval 3.2 s | loss 0.0066 | valid acc 0.533 lm 1.085 (best 0.563 @ epoch 32, 10/off) | 24.2 s/epoch -> full 50-epoch run ~20.1 min, this run <= 3.2 min left\n",
+            "epoch 43/50 | step 12040 | train 21.3 s (208,096 tok/s), eval 3.2 s | loss 0.0053 | valid acc 0.517 lm 1.097 (best 0.563 @ epoch 32, 11/off) | 24.5 s/epoch -> full 50-epoch run ~20.4 min, this run <= 2.9 min left\n",
+            "epoch 44/50 | step 12320 | train 20.7 s (214,446 tok/s), eval 3.2 s | loss 0.0047 | valid acc 0.543 lm 1.132 (best 0.563 @ epoch 32, 12/off) | 23.9 s/epoch -> full 50-epoch run ~19.9 min, this run <= 2.4 min left\n",
+            "epoch 45/50 | step 12600 | train 20.9 s (211,997 tok/s), eval 3.1 s | loss 0.0037 | valid acc 0.510 lm 1.139 (best 0.563 @ epoch 32, 13/off) | 24.0 s/epoch -> full 50-epoch run ~20.0 min, this run <= 2.0 min left\n",
+            "epoch 46/50 | step 12880 | train 21.0 s (211,603 tok/s), eval 3.4 s | loss 0.0030 | valid acc 0.483 lm 1.163 (best 0.563 @ epoch 32, 14/off) | 24.4 s/epoch -> full 50-epoch run ~20.3 min, this run <= 1.6 min left\n",
+            "epoch 47/50 | step 13160 | train 20.8 s (213,219 tok/s), eval 3.2 s | loss 0.0027 | valid acc 0.490 lm 1.172 (best 0.563 @ epoch 32, 15/off) | 24.0 s/epoch -> full 50-epoch run ~20.0 min, this run <= 1.2 min left\n",
+            "epoch 48/50 | step 13440 | train 20.9 s (212,296 tok/s), eval 3.2 s | loss 0.0022 | valid acc 0.497 lm 1.185 (best 0.563 @ epoch 32, 16/off) | 24.1 s/epoch -> full 50-epoch run ~20.1 min, this run <= 0.8 min left\n",
+            "epoch 49/50 | step 13720 | train 20.7 s (214,568 tok/s), eval 3.3 s | loss 0.0021 | valid acc 0.497 lm 1.199 (best 0.563 @ epoch 32, 17/off) | 24.0 s/epoch -> full 50-epoch run ~20.0 min, this run <= 0.4 min left\n",
+            "epoch 50/50 | step 14000 | train 21.2 s (208,867 tok/s), eval 3.4 s | loss 0.0020 | valid acc 0.520 lm 1.215 (best 0.563 @ epoch 32, 18/off) | 24.7 s/epoch -> full 50-epoch run ~20.5 min, this run <= 0.0 min left\n",
+            "[valid @ best epoch 32] n=300  acc=0.5633  exact_match=0.4500  nll2=8.0414  lm_loss=0.8730\n",
+            "  forced endings: 0.000   mean chain length: 22.1 tokens\n",
+            "  acc by steps: 3: 0.492 (n=124)   4: 0.609 (n=133)   5: 0.694 (n=36)   6: 0.286 (n=7)\n",
+            "  acc by nodes: <=21: 0.487 (n=76)   22-23: 0.566 (n=106)   >=24: 0.610 (n=118)\n",
+            "  acc by edges: <=33: 0.581 (n=93)   34-38: 0.545 (n=101)   >=39: 0.566 (n=106)\n",
+            "  acc vs shots: 1: 0.558±0.007   10: 0.559±0.005   100: 0.563±0.000   1000: 0.563±0.000\n",
+            "[test @ best epoch 32] n=500  acc=0.5240  exact_match=0.4080  nll2=8.4332  lm_loss=0.8675\n",
+            "  forced endings: 0.000   mean chain length: 21.5 tokens\n",
+            "  acc by steps: 3: 0.510 (n=202)   4: 0.553 (n=217)   5: 0.449 (n=69)   6: 0.667 (n=12)\n",
+            "  acc by nodes: <=21: 0.504 (n=119)   22-23: 0.524 (n=191)   >=24: 0.537 (n=190)\n",
+            "  acc by edges: <=33: 0.475 (n=183)   34-38: 0.608 (n=166)   >=39: 0.490 (n=151)\n",
+            "  acc vs shots: 1: 0.522±0.003   10: 0.524±0.004   100: 0.523±0.001   1000: 0.524±0.001\n",
+            "time per epoch (median of 50): 23.92 s = train 20.87 s + eval 3.00 s, 212,622 tokens/s\n",
+            "wall-time estimate: 19.9 min for this run's 50 epochs, 19.9 min for a full 50-epoch run (less if early stopping triggers)\n",
+            "done: completed after 50 epochs / 14000 steps; results in /content/drive/MyDrive/qAIR_2.0/Full_Run_B2_01/results/B2_q6_nfull_e50poff_8c8c18_s0\n"
+          ]
+        }
+      ],
+      "source": [
+        "#@title 3. Run settings { display-mode: \"form\" }\n",
+        "#@markdown Pick the settings, then run this cell. It prints the exact command and then trains.\n",
+        "#@markdown Re-running it with the same settings **resumes** the run (or reports it if it has finished).\n",
+        "experiment = \"B2\"  #@param [\"B1\", \"B2\"]\n",
+        "seed = 0  #@param {type:\"integer\"}\n",
+        "#@markdown Training data: `full` = all 17,886 examples, or a number for a smaller prototype run.\n",
+        "train_subset = \"full\"  #@param [\"full\", \"1000\", \"3000\", \"5000\", \"10000\"] {allow-input: true}\n",
+        "max_epochs = 50  #@param {type:\"slider\", min:1, max:100, step:1}\n",
+        "#@markdown Early stopping: stop if validation accuracy hasn't improved for this many epochs (`off` = always run all epochs).\n",
+        "patience = \"off\"  #@param [\"10\", \"5\", \"20\", \"off\"] {allow-input: true}\n",
+        "\n",
+        "#@markdown **Model size (n).** Head size = 2ⁿ, model width = 4 × 2ⁿ (n = 6 → width 256).\n",
+        "#@markdown Quantum models: n = **qubits per head**. B1/B2: just the size, **no qubits**. Keep it the same for every model you compare.\n",
+        "model_size_n = 6  #@param {type:\"slider\", min:3, max:7, step:1}\n",
+        "\n",
+        "#@markdown Quantum models only: B1/B2 ignore `circuit_layers` and need `think_steps` = 0.\n",
+        "circuit_layers = 4  #@param {type:\"slider\", min:1, max:8, step:1}\n",
+        "think_steps = \"0\"  #@param [\"0\", \"2\", \"4\", \"8\"]\n",
+        "#@markdown Session safety: save a checkpoint and stop after this many minutes (0 = no limit).\n",
+        "max_minutes = 0  #@param {type:\"number\"}\n",
+        "#@markdown Extra `key=value` overrides, space-separated (optional), e.g. `train.micro_batch_size=32`.\n",
+        "extra_overrides = \"\"  #@param {type:\"string\"}\n",
+        "#@markdown Untick to only print the command (e.g. to use cells 4-5 after a reconnect without training).\n",
+        "run_now = True  #@param {type:\"boolean\"}\n",
+        "\n",
+        "import shlex\n",
+        "\n",
+        "# What the size setting means for the chosen model\n",
+        "n_qubits = model_size_n\n",
+        "head = 2 ** n_qubits\n",
+        "if experiment in (\"B1\", \"B2\"):\n",
+        "    print(f\"{experiment}: normal transformer, no qubits. Size n={n_qubits}: head {head}, width {4*head}.\")\n",
+        "else:\n",
+        "    print(f\"{experiment}: quantum model, {n_qubits} qubits per head ({head} amplitudes), width {4*head}.\")\n",
+        "\n",
+        "RUN_ARGS = [f\"configs/experiments/{experiment}.yaml\", f\"seed={seed}\",\n",
+        "            f\"data.train_subset={train_subset}\", f\"train.max_epochs={max_epochs}\",\n",
+        "            f\"train.patience={patience}\", f\"model.n_qubits={n_qubits}\",\n",
+        "            f\"model.circuit_layers={circuit_layers}\", f\"model.think_steps={think_steps}\"]\n",
+        "if max_minutes:\n",
+        "    RUN_ARGS.append(f\"train.max_minutes={max_minutes}\")\n",
+        "RUN_ARGS += shlex.split(extra_overrides)\n",
+        "ARGS = \" \".join(shlex.quote(a) for a in RUN_ARGS)\n",
+        "print(\"Command:\\n  python -m qair.train \" + ARGS + \"\\n\", flush=True)\n",
+        "if run_now:\n",
+        "    !python -m qair.train {ARGS}"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": 13,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "ZKWPRlTJX9IG",
+        "outputId": "06715a63-b5f3-49d4-e49e-e396998efe43"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "run B2_q6_nfull_e50poff_8c8c18_s0\n",
+            "  status completed (finished): step 14000, epoch 50/50, best valid acc 0.5633 at epoch 32\n",
+            "  time per epoch (median of 50): 23.92 s = train 20.87 s + eval 3.00 s, 212,622 tokens/s\n",
+            "  wall-time estimate: 19.9 min for this run's 50 epochs, 19.9 min for a full 50-epoch run (less if early stopping triggers)\n",
+            "  3,326,550 real parameters; git bb4bba16\n",
+            "[valid] n=300  acc=0.5633  exact_match=0.4500  nll2=8.0414  lm_loss=0.8730\n",
+            "  forced endings: 0.000   mean chain length: 22.1 tokens\n",
+            "  acc by steps: 3: 0.492 (n=124)   4: 0.609 (n=133)   5: 0.694 (n=36)   6: 0.286 (n=7)\n",
+            "  acc by nodes: <=21: 0.487 (n=76)   22-23: 0.566 (n=106)   >=24: 0.610 (n=118)\n",
+            "  acc by edges: <=33: 0.581 (n=93)   34-38: 0.545 (n=101)   >=39: 0.566 (n=106)\n",
+            "  acc vs shots: 1: 0.558±0.007   10: 0.559±0.005   100: 0.563±0.000   1000: 0.563±0.000\n",
+            "[test] n=500  acc=0.5240  exact_match=0.4080  nll2=8.4332  lm_loss=0.8675\n",
+            "  forced endings: 0.000   mean chain length: 21.5 tokens\n",
+            "  acc by steps: 3: 0.510 (n=202)   4: 0.553 (n=217)   5: 0.449 (n=69)   6: 0.667 (n=12)\n",
+            "  acc by nodes: <=21: 0.504 (n=119)   22-23: 0.524 (n=191)   >=24: 0.537 (n=190)\n",
+            "  acc by edges: <=33: 0.475 (n=183)   34-38: 0.608 (n=166)   >=39: 0.490 (n=151)\n",
+            "  acc vs shots: 1: 0.522±0.003   10: 0.524±0.004   100: 0.523±0.001   1000: 0.524±0.001\n",
+            "  files: /content/drive/MyDrive/qAIR_2.0/Full_Run_B2_01/results/B2_q6_nfull_e50poff_8c8c18_s0\n"
+          ]
+        }
+      ],
+      "source": [
+        "#@title 4. Report: status, time per epoch and final metrics of the run in cell 3 { display-mode: \"form\" }\n",
+        "!python -m qair.report {ARGS}"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": 14,
+      "metadata": {
+        "colab": {
+          "base_uri": "https://localhost:8080/"
+        },
+        "id": "vVY-DkF3X9IG",
+        "outputId": "c007339c-60ba-4ce7-cdb7-226b900db7bc"
+      },
+      "outputs": [
+        {
+          "output_type": "stream",
+          "name": "stdout",
+          "text": [
+            "Command:\n",
+            "  python -m qair.eval configs/experiments/B2.yaml seed=0 data.train_subset=full train.max_epochs=50 train.patience=off model.n_qubits=6 model.circuit_layers=4 model.think_steps=0 eval.split=train\n",
+            "\n",
+            "run B2_q6_nfull_e50poff_8c8c18_s0, checkpoint /content/drive/MyDrive/qAIR_2.0/Full_Run_B2_01/checkpoints/B2_q6_nfull_e50poff_8c8c18_s0/best.pt\n",
+            "[train] n=17886  acc=0.8314  exact_match=0.7447  nll2=1.9312  lm_loss=0.0294\n",
+            "  forced endings: 0.000   mean chain length: 21.6 tokens\n",
+            "  acc by steps: 3: 0.835 (n=7140)   4: 0.872 (n=7645)   5: 0.741 (n=2541)   6: 0.641 (n=560)\n",
+            "  acc by nodes: <=21: 0.852 (n=4446)   22-23: 0.829 (n=6318)   >=24: 0.821 (n=7122)\n",
+            "  acc by edges: <=33: 0.844 (n=5839)   34-38: 0.825 (n=5982)   >=39: 0.826 (n=6065)\n",
+            "  acc vs shots: 1: 0.830±0.001   10: 0.832±0.001   100: 0.831±0.001   1000: 0.831±0.000\n",
+            "predictions -> /content/drive/MyDrive/qAIR_2.0/Full_Run_B2_01/results/B2_q6_nfull_e50poff_8c8c18_s0/predictions_train.csv\n"
+          ]
+        }
+      ],
+      "source": [
+        "#@title 5. (Optional) Evaluate the best checkpoint on one split { display-mode: \"form\" }\n",
+        "split = \"train\"  #@param [\"valid\", \"test\", \"train\"]\n",
+        "print(\"Command:\\n  python -m qair.eval \" + ARGS + f\" eval.split={split}\\n\", flush=True)\n",
+        "!python -m qair.eval {ARGS} eval.split={split}"
+      ]
+    },
+    {
+      "cell_type": "code",
+      "execution_count": null,
+      "metadata": {
+        "id": "yIXLFefaX9IG"
+      },
+      "outputs": [],
+      "source": [
+        "#@title 6. (Optional) GPU sanity check: the tiny smoke run (about 1 min) { display-mode: \"form\" }\n",
+        "# The same tiny B1 as the CPU smoke test, run with fp16 autocast on the GPU. It checks\n",
+        "# that AMP gives no NaN/inf. It writes to local disk only, so the Drive ledger\n",
+        "# (results/runs.jsonl) never contains smoke runs.\n",
+        "!QAIR_ROOT=/content/qair_smoke python -m qair.train configs/experiments/smoke_b1.yaml"
+      ]
+    }
+  ]
+}

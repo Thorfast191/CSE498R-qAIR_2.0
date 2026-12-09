@@ -56,8 +56,10 @@ measurement is what matters.
   (free T4, 16 GB, fp16 only, no bf16; sessions can drop at any time and last about 12 h max)**.
   Kaggle GPUs are a backup.
 - Colab: mount Drive, `git clone` or `git pull` the repo, `pip install -e .`, then run modules
-  with `python -m qair.<module>`. The notebook sets `QAIR_ROOT=/content/drive/MyDrive/qair`
-  and `QAIR_SCRATCH=/content/qair_local`.
+  with `python -m qair.<module>`. The notebook sets
+  `QAIR_ROOT=/content/drive/MyDrive/<DRIVE_FOLDER>/<RUN_GROUP>` (cell 1 form fields; folder
+  default `qAIR_2.0`, one run group per batch of runs, created if missing) and
+  `QAIR_SCRATCH=/content/qair_local`.
   **Notebooks are thin drivers only. All logic lives in `src/`.**
 - My local machine may have no GPU. Every component must run on CPU with a tiny config
   (seconds) for tests and smoke runs. **Never start long training runs locally.**
@@ -65,13 +67,16 @@ measurement is what matters.
   Device selection is CUDA if available, else CPU. Never MPS (patchy complex support).
 - Google Drive layout. Paths come from config/env, never hard-coded:
   ```
-  /content/drive/MyDrive/qair/
+  /content/drive/MyDrive/<DRIVE_FOLDER>/<RUN_GROUP>/   # e.g. qAIR_2.0/Zhu_Run_01
     raw/            # downloaded datasets (untouched)
     processed/      # cached preprocessed tensors, named by config hash
     checkpoints/    # <run_name>/{last.pt, prev.pt, best.pt, config.yaml}
     results/        # runs.jsonl, per-run metrics CSVs, figures
     hf_cache/       # HF_HOME (only needed later for Track B)
   ```
+  Each run group has its own `results/runs.jsonl`, so `aggregate_results.py` (Phase 4) must
+  read several groups. Existing groups: `Prototype_Run_B1_01`, `Full_Run_B1_01`,
+  `Full_Run_B2_01`.
 - At the start of a Colab run, copy the needed `processed/` file from Drive to `/content`
   (Drive I/O is slow). Write checkpoints and results back to Drive.
 - Never commit data, checkpoints, results or secrets. Keep `.gitignore` up to date.
@@ -86,6 +91,7 @@ qair-v2/
 │   ├── base.yaml               # shared defaults
 │   ├── data/prosqa.yaml
 │   ├── model/{softmax_gpt,quantum_gpt}.yaml
+│   ├── recipes/zhu.yaml        # a shared training recipe (section 7, "Training recipe")
 │   └── experiments/            # one YAML per (model x ablation); seed set via CLI
 ├── src/qair/
 │   ├── config.py               # dataclasses + YAML loading + CLI overrides (key=value)
@@ -308,12 +314,14 @@ Resolved decisions (2026-12-08):
 | ID | Model | Notes | Matched to | Priority |
 |----|-------|-------|------------|----------|
 | Q1-circuit | quantum GPT, circuit gates, Pauli readout, `no_cot` | **main model** | | P1 |
-| B1 | softmax GPT, `no_cot` | direct-answer baseline | | P1 |
+| B1 | softmax GPT, `no_cot` | direct-answer baseline (original recipe; memorised, see section 12) | | P1 |
+| B1_zhu | softmax GPT, `no_cot`, Zhu et al. recipe (`configs/recipes/zhu.yaml`) | recipe check: can a baseline learn ProsQA from scratch at all? | | P1 |
+| B2_zhu | softmax GPT, `cot`, Zhu et al. recipe | recipe check with explicit CoT | | P1 |
 | A5 | **parameter-matched classical**: softmax GPT with only the MLP hidden width resized (wider or narrower, as needed) to Q1-circuit's real-DOF count | **the key control** | Q1-circuit | P1 |
 | A1 | Q1-circuit with coefficients \|a\|: Born(\|a\|) | no phase in the attention coefficients, so no destructive interference from them | Q1-circuit | P1 |
 | A7 | Q1-circuit with `early_collapse` (top-1 basis projection per head after every layer, straight-through) | "collapse like CoT" control | Q1-circuit | P1 |
 | Q1-dense | quantum GPT, dense unitary gates, Pauli readout (same as Q1-circuit), `no_cot` | upper-bound variant; only the gates differ from Q1-circuit | | P2 |
-| B2 | softmax GPT, `cot` | explicit CoT baseline | | P2 |
+| B2 | softmax GPT, `cot` | explicit CoT baseline (original recipe; memorised, see section 12) | | P2 |
 | Q2 | quantum GPT (circuit), `cot` | quantum model with explicit CoT | | P2 |
 | Q1-think | Q1-circuit with K ∈ {0, 2, 4, 8} latent think steps (section 6, item 7) | deferred measurement across steps; decided after P1 results | | P2 |
 | Q1-pause | Q1-circuit with K learned pause embeddings, no fed-back state (same K, same compute) | no-feedback control; Q1-think vs Q1-pause is the key latent-thinking comparison | Q1-think | P2 |
@@ -335,7 +343,8 @@ the normalisation. "Matched to" means within ±1% real DOF, enforced by a test.
 A5 may need a *narrower* MLP than B1: Q1-circuit's attention has fewer parameters than
 standard attention, so the exact width depends on the vocab size (computed in Phase 3).
 
-Defaults: n_qubits = 6 (so d_head = 64 and d_model = 256), heads = 4, layers = 4,
+Original defaults (`configs/base.yaml`, used by B1 and B2; they memorised, see section 12):
+n_qubits = 6 (so d_head = 64 and d_model = 256), heads = 4, layers = 4,
 dropout = 0, AdamW lr = 3e-4 with betas (0.9, 0.95), warmup = 500 steps, then cosine decay
 to 10% of the lr, weight decay = 0.1 on weight matrices and embeddings only, gradient
 clipping 1.0. **Effective batch size 64 for every model**; models that don't fit in memory
@@ -344,6 +353,48 @@ whole effective batch so accumulation is exact. At most 50 epochs, evaluation on
 early stopping on validation accuracy with patience 10 evaluations, ties broken by
 validation loss (the valid set is small, so one example moves accuracy by about 0.3%).
 Pick the best checkpoint on **valid**, report on **test** once.
+
+### Training recipe (decided 2026-12-09)
+
+- **The training setup is shared by all models.** Models differ only in the attention block
+  and the head (section 6). Optimiser, lr schedule, epochs, hop filter, batch and model shape
+  (layers, heads, width) are the same for every model in a comparison.
+- **Phase 3 models use the same recipe as the winning baseline.** A recipe lives in one file
+  under `configs/recipes/`, which every experiment using it includes through `_base_`
+  (after its model file), so it cannot drift between models.
+- Candidate recipes:
+  - Original defaults above (`configs/base.yaml`): B1, B2. Memorised (section 12).
+  - **Zhu et al. 2025** (`configs/recipes/zhu.yaml`): B1_zhu, B2_zhu. 2 layers, 12 heads ×
+    64 = d_model 768, AdamW betas (0.9, 0.95), weight decay 0.01, **constant lr 1e-4, no
+    warmup**, effective batch 64, `train_hops` 3-4, at most 300 epochs, patience off, a
+    checkpoint every epoch. The 3-4-hop filter gives 14,785 / 257 / 419 problems
+    (train / valid / test): exactly the counts of the paper's Table 4.
+- Deviations from the paper (arXiv 2505.12514v3, section 5.1 and App. C):
+  - The paper uses 8 heads at d_model 768. Our width rule (d_model = n_heads·2^n_qubits)
+    needs a power-of-2 head size, so 12 × 64 keeps the width and changes the head count.
+  - The paper doesn't state its batch size; we use 64 (as for every model).
+  - The paper's "300 epochs" is stated for Coconut's multi-stage curriculum (25 epochs per
+    stage); the CoT / no-CoT budget is not given separately. We give them 300.
+  - Weight decay only on weight matrices and embeddings, as for every model here.
+  - Tokens: the paper makes each graph node its own token; our word-level vocabulary
+    (section 5) does the same (every symbol is one word).
+  - Reference numbers: CoT and no-CoT reach about 75% (chance 50%), Coconut near-perfect;
+    a 12-layer CoT model reaches 83%.
+- **Hop filters and model selection.** `data.train_hops` filters training (before
+  `train_subset`). `data.eval_hops` picks the hops evaluated (default all). Valid and test
+  are each reported as two blocks: in-distribution (evaluated hops that were trained on:
+  used for `best.pt`, early stopping and the headline test number) and held-out
+  (`valid_ood` / `test_ood`: evaluated hops not trained on, e.g. 5-6, a length-generalisation
+  test). With 3-4 training hops the held-out blocks are small (valid 43, test 81, so about
+  ±5.5% standard error on test): always report their n.
+- What a B1_zhu success would show: that this recipe trains. It would not show which of the
+  changed settings mattered (layers, width, heads, lr, schedule, weight decay, hops, epochs).
+  Attribution runs: later, optional.
+- A5 at any recipe shape: its MLP width comes from `qair.models.registry.match_mlp_hidden`
+  (tested within ±1% at 4 heads × 4 layers and at 12 heads × 2 layers).
+- Expected T4 time of a 300-epoch Zhu-recipe run: about 4 h (B1_zhu) to 5 h (B2_zhu), so
+  run with `train.max_minutes=170` and resume. The first epoch's log line gives the measured
+  estimate.
 
 ### User-adjustable settings (config keys and CLI overrides, validated)
 
@@ -356,6 +407,15 @@ Pick the best checkpoint on **valid**, report on **test** once.
 | `model.n_qubits` | 3–7 | 6 | d_head = 2^n_qubits and d_model = n_heads·d_head for **all** models (B1/A5 included), so comparisons stay matched. A5's MLP width is recomputed for parameter matching at any n_qubits. In every run name. |
 | `model.circuit_layers` | 1–8 | 4 | circuit gates only; ignored by the softmax models and left out of their run name and config hash |
 | `model.think_steps` | 0, 2, 4, 8 | 0 | implemented in Phase 3; must be 0 for the softmax models and left out of their run name and config hash |
+| `model.n_heads` | integer ≥ 1 | 4 (Zhu recipe: 12) | d_model = n_heads·2^n_qubits for every model. Hashed, not in the run name. |
+| `model.n_layers` | integer ≥ 1 | 4 (Zhu recipe: 2) | Hashed, not in the run name. |
+| `train.lr_schedule` | `cosine`, `constant` | `cosine` (Zhu recipe: `constant`) | Both start with `train.warmup_steps` of linear warmup (0 = none). Cosine decays to `min_lr_ratio`·lr. Hashed, not in the run name. |
+| `train.weight_decay` | number ≥ 0 | 0.1 (Zhu recipe: 0.01) | On weight matrices and embeddings only. Hashed, not in the run name. |
+| `data.train_hops` | `all`, a number, or `"lo-hi"` | `all` (Zhu recipe: `"3-4"`) | Hop = number of gold steps. Filters training, before `train_subset`. Hashed, not in the run name. |
+| `data.eval_hops` | `all`, a number, or `"lo-hi"` | `all` | Hops evaluated on valid/test, reported as an in-distribution block (also trained on) and a held-out block (`*_ood`, not trained on). Must overlap `train_hops`. Hashed, not in the run name. |
+
+In the Colab form (cell 3), blank fields keep the experiment config's value, so picking
+B1_zhu with an untouched form reproduces `configs/experiments/B1_zhu.yaml` exactly (tested).
 
 Run names include these settings plus a short config hash:
 `{exp_id}_q{n_qubits}c{circuit_layers}k{think_steps}_n{train_subset}_e{max_epochs}p{patience}_{hash6}_s{seed}`.
@@ -369,6 +429,13 @@ The config hash covers everything that changes what is trained. It leaves out th
 (`max_minutes`, `stop_after_steps`, `log_every`, `micro_batch_size`, `ckpt_every`, `wandb`)
 and the model settings the model ignores. So runs with different settings never share a
 checkpoint folder, and re-running the same command resumes the same run.
+The settings added on 2026-12-09 (heads, layers, lr schedule, weight decay, hops) are
+covered by the hash but not spelled out in the run name, so existing run names stay valid;
+the `exp_id` (e.g. `B1_zhu`) names the recipe. Keys added after the first runs are left out
+of the hash while they hold their default (`qair.config.HASH_OMIT_IF_DEFAULT`; a default
+always means the behaviour before the key existed), so adding a setting never renames an
+existing run. A test pins the names of the two finished Drive runs
+(`B1_q6_nfull_e50poff_41f185_s0`, `B2_q6_nfull_e50poff_8c8c18_s0`).
 
 ## 8. Training infrastructure requirements
 
@@ -419,6 +486,10 @@ checkpoint folder, and re-running the same command resumes the same run.
    aiming for about 100%, run on CPU and timed), the resume-equivalence test,
    `colab_driver.ipynb` with a "Run settings" form (default B1) that prints the exact command
    before running it, time-per-epoch logging, and an estimate of the full B1 run time on a T4.
+   - 2b (2026-12-09), **training recipe:** after B1/B2 memorised (section 12): the settings
+     `n_layers`, `n_heads`, `lr_schedule`, `weight_decay`, `train_hops`, `eval_hops`; the
+     Zhu-recipe configs B1_zhu/B2_zhu; held-out-hop evaluation blocks; the
+     `DRIVE_FOLDER`/`RUN_GROUP` notebook fields and blank-means-config form fields.
 3. **Quantum model:** all model changes in section 6. That means `quantum_gpt.py` via the
    registry, the fp32 autocast guard, circuit gates plus the PennyLane equivalence test,
    per-head sharpness β, the Pauli readout (unnormalised, plus ‖ψ‖²) for both gate types and
@@ -456,3 +527,24 @@ checkpoint folder, and re-running the same command resumes the same run.
   pytest, matplotlib (Phase 6), pennylane (Phase 3; dev/test and Q3), and wandb as an
   optional extra. Each run logs the exact versions instead.
 - If something in this plan is technically wrong or there's a better way, say so directly.
+
+## 12. Findings log
+
+Results that changed the plan. Each entry states what was observed. It names a cause only
+when an experiment has established it.
+
+- **2026-12-09: B1 and B2 with the original recipe memorised the training set and stayed at
+  chance on valid/test.**
+  - Setup: the original section 7 defaults (4 layers, 4 heads, d_model 256, AdamW lr 3e-4,
+    500 warmup steps then cosine decay to 10% over 50 epochs, weight decay 0.1, batch 64),
+    full ProsQA (all hops), seed 0, patience off. Runs `B1_q6_nfull_e50poff_41f185_s0`
+    (Drive group `Full_Run_B1_01`) and `B2_q6_nfull_e50poff_8c8c18_s0` (`Full_Run_B2_01`).
+  - B1 (`no_cot`), best checkpoint (epoch 18): train 93%, valid 55.7%, test 53.2%.
+  - B2 (`cot`), best checkpoint (epoch 32): train 83.1%, valid 56.3%, test 52.4%;
+    0% forced endings.
+  - Training loss went to about 0 while the validation LM loss rose from about epoch 12.
+  - **Cause not established.** At epoch 12 the cosine lr was still about 2.7e-4 (90% of its
+    peak), so the memorisation started before the decay had much effect. Candidate
+    explanations: model shape, lr, weight decay, epoch budget or schedule. B1_zhu / B2_zhu
+    test the Zhu et al. recipe as a whole, not any one of these settings.
+  - One seed each; not a reported result. The configs and Drive results are kept.

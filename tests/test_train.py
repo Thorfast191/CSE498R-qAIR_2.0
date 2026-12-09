@@ -102,6 +102,59 @@ def test_learning_rate_schedule() -> None:
     assert all(x >= y for x, y in zip(after, after[1:]))
 
 
+def test_constant_learning_rate_schedule() -> None:
+    flat = [lr_at(s, 1e-4, warmup=0, total=100, min_ratio=0.1, schedule="constant") for s in (0, 1, 99, 500)]
+    assert flat == [1e-4] * 4
+    warm = lambda s: lr_at(s, 1.0, warmup=4, total=100, min_ratio=0.1, schedule="constant")  # noqa: E731
+    assert [warm(s) for s in range(6)] == pytest.approx([0.25, 0.5, 0.75, 1.0, 1.0, 1.0])
+    with pytest.raises(ValueError):
+        lr_at(10, 1.0, warmup=0, total=100, min_ratio=0.1, schedule="linear")
+
+
+def test_constant_schedule_is_used_in_training(fake_cfg, tmp_path) -> None:
+    cfg = tiny_cfg(fake_cfg, tmp_path, lr_schedule="constant", warmup_steps=0, lr=3e-3)
+    train(cfg, quiet=True)
+    assert {float(r["lr"]) for r in read_csv(results(cfg) / "train_log.csv")} == {3e-3}
+
+
+def test_hop_filters_train_select_and_report_blocks(fake_cfg, tmp_path) -> None:
+    """Fake data hops: train 3/2/4/2, valid 2/3, test 2/3. Training on 2 hops: model
+    selection sees only the 2-hop valid problem, and the 3-hop ones are a held-out block."""
+    cfg = copy.deepcopy(tiny_cfg(fake_cfg, tmp_path))
+    cfg.data.train_hops = 2
+    validate(cfg)
+    trainer = Trainer(cfg, quiet=True)
+    data = trainer.data
+    assert {r["meta"]["n_steps"] for r in data.train.records} == {2} and len(data.train) == 2
+    assert [len(data.valid), len(data.valid_ood), len(data.test), len(data.test_ood)] == [1, 1, 1, 1]
+    assert trainer.eval_ds is data.valid                      # selection: in-distribution only
+    assert [name for name, _ in data.blocks("test")] == ["test", "test_ood"]
+
+    record = trainer.run()
+    m = record["metrics"]
+    assert set(m) == {"valid", "valid_ood", "test", "test_ood"}
+    assert (m["test"]["hops"], m["test"]["held_out"]) == ("2", False)
+    assert (m["test_ood"]["hops"], m["test_ood"]["held_out"]) == ("3", True)
+    assert m["test_ood"]["n"] == 1 and set(m["test_ood"]["shots"]) == {"1", "10", "100", "1000"}
+    assert record["settings"]["train_hops"] == 2 and record["settings"]["train_size"] == 2
+    for name in ("predictions_valid_ood.csv", "predictions_test_ood.csv"):
+        assert (results(cfg) / name).exists(), name
+
+
+def test_without_hop_filters_nothing_is_held_out(fake_cfg, tmp_path) -> None:
+    data = Trainer(tiny_cfg(fake_cfg, tmp_path), quiet=True).data
+    assert data.valid_ood is None and data.test_ood is None and len(data.train) == 4
+    assert [name for name, _ in data.blocks("valid")] == ["valid"]
+
+
+@pytest.mark.parametrize("hops, message", [(9, "no training examples"), (4, "no valid examples")])
+def test_hop_filters_that_empty_a_split_raise(fake_cfg, tmp_path, hops, message) -> None:
+    cfg = copy.deepcopy(tiny_cfg(fake_cfg, tmp_path))
+    cfg.data.train_hops = hops            # 4: trains on one problem, but valid has no 4-hop one
+    with pytest.raises(ValueError, match=message):
+        Trainer(cfg, quiet=True)
+
+
 def test_weight_decay_only_on_matrices_and_embeddings() -> None:
     from qair.config import ModelConfig
     model = build_model(ModelConfig(n_qubits=3, n_heads=2, n_layers=2, max_len=16), 20)

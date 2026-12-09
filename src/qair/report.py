@@ -14,8 +14,6 @@ from qair.paths import Paths, resolve_paths
 from qair.utils.ckpt import load_latest
 from qair.utils.logging import timing_summary
 
-FULL_RUN_EPOCHS = 50
-
 
 def describe_run(cfg: Config, paths: Paths) -> str:
     """Status line, timing summary and (if finished) the final metrics of `cfg`'s run."""
@@ -28,8 +26,7 @@ def describe_run(cfg: Config, paths: Paths) -> str:
     lines.append(f"  status {state['status']}{' (finished)' if state['finished'] else ''}: "
                  f"step {state['step']}, epoch {state['epoch']}/{cfg.train.max_epochs}, best "
                  f"{cfg.train.eval_split} acc {best['acc']:.4f} at epoch {best['epoch']}")
-    lines.append("  " + timing_summary(results / "epoch_log.csv", cfg.train.max_epochs,
-                                       FULL_RUN_EPOCHS).replace("\n", "\n  "))
+    lines.append("  " + timing_summary(results / "epoch_log.csv", cfg.train.max_epochs).replace("\n", "\n  "))
     final = results / "final.json"
     if state["finished"] and final.exists():
         record = json.loads(final.read_text(encoding="utf-8"))

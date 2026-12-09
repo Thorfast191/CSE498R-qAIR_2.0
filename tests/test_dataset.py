@@ -131,3 +131,26 @@ def test_stratified_subset_rejects_bad_sizes(bad) -> None:
 
     with pytest.raises(ValueError):
         stratified_subset(synthetic_records({3: 600, 4: 400}), bad)
+
+
+# --------------------------------------------------------------------------------------
+# Hop filters (data.train_hops / data.eval_hops)
+# --------------------------------------------------------------------------------------
+def test_filter_and_split_by_hops() -> None:
+    from qair.data.dataset import filter_hops, hops_label, split_by_hops
+
+    records = synthetic_records({3: 4, 4: 3, 5: 2, 6: 1})
+    hops = lambda rs: sorted({r["meta"]["n_steps"] for r in rs})  # noqa: E731
+    assert filter_hops(records, None) == records
+    assert hops(filter_hops(records, {3, 4})) == [3, 4] and len(filter_hops(records, {3, 4})) == 7
+    # trained on 3-4, everything evaluated: in-distribution 3-4, held out 5-6
+    in_dist, held_out = split_by_hops(records, {3, 4}, None)
+    assert (hops(in_dist), hops(held_out), len(in_dist), len(held_out)) == ([3, 4], [5, 6], 7, 3)
+    # eval_hops narrows what is evaluated at all
+    in_dist, held_out = split_by_hops(records, {3, 4}, {4, 5})
+    assert (hops(in_dist), hops(held_out)) == ([4], [5])
+    # trained on every hop: nothing is held out
+    assert split_by_hops(records, None, None) == (records, [])
+    assert split_by_hops(records, None, {6}) == (filter_hops(records, {6}), [])
+    assert [hops_label(rs) for rs in (records, in_dist, filter_hops(records, {3, 5}), [])] == \
+        ["3-6", "4", "3,5", "none"]

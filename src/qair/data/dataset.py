@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Sequence
+from typing import Any, Collection, Iterable, Sequence
 
 import torch
 from torch.utils.data import Dataset
@@ -86,6 +86,43 @@ def stratified_subset(records: Sequence[dict], size: int | str, seed: int = SUBS
         order = torch.randperm(len(groups[k]), generator=generator)[: quota[k]].tolist()
         chosen += [groups[k][i] for i in order]
     return sorted(chosen, key=lambda r: r["idx"])
+
+
+def n_hops(record: dict) -> int:
+    """Number of reasoning hops of a problem: the length of its gold chain (`len(steps)`)."""
+    return record["meta"]["n_steps"]
+
+
+def filter_hops(records: Sequence[dict], hops: Collection[int] | None) -> list[dict]:
+    """The records whose hop count is in `hops` (all of them for None), in their order."""
+    return list(records) if hops is None else [r for r in records if n_hops(r) in hops]
+
+
+def split_by_hops(records: Sequence[dict], train_hops: Collection[int] | None,
+                  eval_hops: Collection[int] | None) -> tuple[list[dict], list[dict]]:
+    """Split an evaluation split into (in-distribution, held-out) records.
+
+    The evaluated records are those with hops in `eval_hops` (None = all). Of these, the
+    in-distribution block has hops the model was trained on (`train_hops`, None = all);
+    the held-out block has the rest (empty when training used every hop).
+    """
+    evaluated = filter_hops(records, eval_hops)
+    if train_hops is None:
+        return evaluated, []
+    return ([r for r in evaluated if n_hops(r) in train_hops],
+            [r for r in evaluated if n_hops(r) not in train_hops])
+
+
+def hops_label(records: Iterable[dict]) -> str:
+    """Compact label of the hop counts present, e.g. "3-4", "5-6", "3-6", "4" or "3,5"."""
+    values = sorted({n_hops(r) for r in records})
+    runs: list[list[int]] = []
+    for v in values:
+        if runs and v == runs[-1][-1] + 1:
+            runs[-1].append(v)
+        else:
+            runs.append([v])
+    return ",".join(str(r[0]) if len(r) == 1 else f"{r[0]}-{r[-1]}" for r in runs) or "none"
 
 
 class ProsQADataset(Dataset):

@@ -9,7 +9,7 @@ import json
 import pytest
 
 from qair.config import PathsConfig, load_config
-from qair.data.dataset import FORMATS, ProsQADataset
+from qair.data.dataset import FORMATS, ProsQADataset, filter_hops, split_by_hops
 from qair.data.download import DEFAULT_CONFIG, SPLITS, raw_file
 from qair.data.preprocess import build_cache, cache_key
 from qair.paths import resolve_paths
@@ -51,3 +51,12 @@ def test_no_leakage_and_no_order_shortcut(cache: dict) -> None:
 def test_every_sequence_fits_default_max_len(cache: dict, fmt: str) -> None:
     for split in SPLITS:
         ProsQADataset.from_cache(cache, split, fmt, max_len=CFG.model.max_len)  # raises if too long
+
+
+def test_three_to_four_hop_subset_matches_zhu_et_al(cache: dict) -> None:
+    """Zhu et al. (2025), App. C, Table 4: 14,785 / 257 / 419 problems with 3-4 hops. Our
+    train_hops=3-4 filter gives exactly these counts; the rest (5-6 hops) is held out."""
+    hops = {3, 4}
+    assert len(filter_hops(cache["splits"]["train"], hops)) == 14785
+    blocks = {split: split_by_hops(cache["splits"][split], hops, None) for split in ("valid", "test")}
+    assert {s: (len(a), len(b)) for s, (a, b) in blocks.items()} == {"valid": (257, 43), "test": (419, 81)}

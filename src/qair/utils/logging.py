@@ -3,7 +3,7 @@
 Per run, in `results/<run_name>/`:
     train_log.csv          every `log_every` steps: loss, lr, gradient norm, throughput
     eval_log.csv           every evaluation: accuracy, losses, forced-ending rate
-    epoch_log.csv          every epoch: train/eval seconds, throughput, full-run estimates
+    epoch_log.csv          every epoch: train/eval seconds, throughput, run-time estimates
     predictions_<split>.csv one row per evaluated example
     final.json             the record that is also appended to results/runs.jsonl
 """
@@ -95,8 +95,13 @@ def epoch_timing(epoch_log: Path) -> dict[str, float] | None:
             "tokens_per_s": med("tokens_per_s")}
 
 
-def timing_summary(epoch_log: Path, max_epochs: int, full_epochs: int) -> str:
-    """Human-readable time per epoch and wall-time estimates from an epoch_log.csv."""
+def format_minutes(minutes: float) -> str:
+    """"42.0 min", or "3.4 h (205 min)" from two hours on (long runs span sessions)."""
+    return f"{minutes:.1f} min" if minutes < 120 else f"{minutes / 60:.1f} h ({minutes:.0f} min)"
+
+
+def timing_summary(epoch_log: Path, max_epochs: int) -> str:
+    """Human-readable time per epoch and the wall-time estimate of the run's `max_epochs`."""
     timing = epoch_timing(epoch_log)
     if timing is None:
         return "no completed epochs yet"
@@ -104,6 +109,5 @@ def timing_summary(epoch_log: Path, max_epochs: int, full_epochs: int) -> str:
     return (f"time per epoch (median of {timing['epochs_measured']}): {per:.2f} s "
             f"= train {timing['train_s']:.2f} s + eval {timing['eval_s']:.2f} s, "
             f"{timing['tokens_per_s']:,.0f} tokens/s\n"
-            f"wall-time estimate: {per * max_epochs / 60:.1f} min for this run's {max_epochs} epochs, "
-            f"{per * full_epochs / 60:.1f} min for a full {full_epochs}-epoch run "
-            f"(less if early stopping triggers)")
+            f"wall-time estimate: {format_minutes(per * max_epochs / 60)} for this run's {max_epochs} "
+            f"epochs (less if early stopping triggers)")

@@ -7,9 +7,9 @@ import pytest
 import torch
 
 from qair.config import ModelConfig
-from qair.models.registry import build_model
+from qair.models.registry import build_model, match_mlp_hidden
 from qair.models.softmax_gpt import SoftmaxAttention
-from qair.utils.params import count_real_params
+from qair.utils.params import count_real_params, relative_gap
 
 VOCAB = 37
 
@@ -138,3 +138,23 @@ def test_fp16_autocast_gives_finite_loss_and_fp32_log_probs() -> None:
     assert torch.isfinite(loss) and torch.isfinite(logp).all()
     loss.backward()
     assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+
+
+@pytest.mark.parametrize("shape", [(4, 4), (12, 2)])   # (heads, layers): §7 default, Zhu recipe
+@pytest.mark.parametrize("scale", [0.8, 1.15])         # narrower and wider MLP than the default
+def test_mlp_width_can_match_any_parameter_budget(shape: tuple[int, int], scale: float) -> None:
+    """A5 support: resizing only the MLP hits a target real-DOF count within ±1% (§2),
+    at the default shape and at the Zhu-recipe shape (12 heads x 64 = 768, 2 layers)."""
+    heads, layers = shape
+    cfg = ModelConfig(n_qubits=6, n_heads=heads, n_layers=layers, max_len=512)
+    vocab = 70
+    target = round(scale * count_real_params(build_model(cfg, vocab)))
+    hidden = match_mlp_hidden(cfg, vocab, target)
+    assert (hidden < 4 * cfg.d_model) == (scale < 1)
+    matched = build_model(ModelConfig(**{**cfg.__dict__, "mlp_hidden": hidden}), vocab)
+    assert relative_gap(count_real_params(matched), target) < 0.01
+
+
+def test_mlp_matching_refuses_an_unreachable_budget() -> None:
+    with pytest.raises(ValueError, match="cannot reach"):
+        match_mlp_hidden(tiny(), VOCAB, 10)

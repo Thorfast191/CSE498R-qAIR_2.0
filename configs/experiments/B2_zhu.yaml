@@ -1,0 +1,7 @@
+# B2_zhu: softmax GPT with explicit chain of thought (cot), trained with the Zhu et al.
+# recipe (configs/recipes/zhu.yaml). Baseline, not parameter-matched. 3 seeds.
+#   python -m qair.train configs/experiments/B2_zhu.yaml seed=0 train.max_minutes=170
+_base_: [../base.yaml, ../data/prosqa.yaml, ../model/softmax_gpt.yaml, ../recipes/zhu.yaml]
+exp_id: B2_zhu
+data:
+  fmt: cot

@@ -28,9 +28,16 @@ Secondary metrics
     shots (eval only): k samples from the two-candidate distribution, majority vote, a
         seeded coin for ties; accuracy as mean ± sample std over `shot_repeats` repeats.
 
+Hop blocks
+    With `data.train_hops` set (e.g. 3-4), valid and test are each reported as two blocks:
+    `<split>` holds the hops the model was trained on (in-distribution: model selection
+    and the headline number) and `<split>_ood` the other evaluated hops (e.g. 5-6), a
+    length-generalisation test. Each block's metrics name its hops.
+
 Usage:
     python -m qair.eval configs/experiments/B1.yaml [key=value ...] [eval.split=test]
-evaluates the run's best.pt on one split and writes predictions_<split>.csv.
+evaluates the run's best.pt on one split (both of its blocks) and writes
+predictions_<block>.csv.
 """
 from __future__ import annotations
 
@@ -281,8 +288,11 @@ def evaluate(model: nn.Module, dataset: ProsQADataset, device: torch.device, *,
 
 
 def format_metrics(name: str, m: dict[str, Any]) -> str:
-    """A readable multi-line summary of one evaluation."""
-    lines = [f"[{name}] n={m['n']}  acc={m['acc']:.4f}  exact_match={m['exact_match']:.4f}  "
+    """A readable multi-line summary of one evaluation (block)."""
+    hops = ""
+    if m.get("hops") is not None:
+        hops = f" hops {m['hops']}" + (" (held out of training)" if m.get("held_out") else "")
+    lines = [f"[{name}]{hops} n={m['n']}  acc={m['acc']:.4f}  exact_match={m['exact_match']:.4f}  "
              f"nll2={m['nll2']:.4f}  lm_loss={m['lm_loss']:.4f}"]
     if m.get("forced_end_rate") is not None:
         lines.append(f"  forced endings: {m['forced_end_rate']:.3f}   mean chain length: "
@@ -308,7 +318,7 @@ def strip_nan(value: Any) -> Any:
 def main(argv: list[str] | None = None) -> None:
     """Evaluate a run's best checkpoint on `eval.split` and write predictions_<split>.csv."""
     from qair.config import cli_config
-    from qair.train import build_datasets, pick_device
+    from qair.train import build_datasets, evaluate_block, pick_device
     from qair.models.registry import build_model
     from qair.paths import resolve_paths
     from qair.utils.ckpt import load_checkpoint
@@ -323,17 +333,15 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(f"no checkpoint at {best}; train the run first")
     model = build_model(cfg.model, len(data.tokenizer.itos)).to(device)
     model.load_state_dict(load_checkpoint(best)["model"])
-    dataset = data.by_name(cfg.eval.split)
-    result = evaluate(model, dataset, device, batch_size=cfg.eval.batch_size,
-                      max_cot_tokens=cfg.eval.max_cot_tokens, max_len=cfg.model.max_len,
-                      amp=cfg.train.amp, shots=cfg.eval.shots, shot_repeats=cfg.eval.shot_repeats,
-                      seed=cfg.seed)
-    out = paths.results / cfg.run_name / f"predictions_{cfg.eval.split}.csv"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    write_csv(out, result.rows, PREDICTION_FIELDS)
+    amp = cfg.train.amp and device.type == "cuda"
     print(f"run {cfg.run_name}, checkpoint {best}")
-    print(format_metrics(cfg.eval.split, result.metrics))
-    print(f"predictions -> {out}")
+    for name, dataset in data.blocks(cfg.eval.split):
+        result = evaluate_block(model, dataset, name, cfg, device, amp)
+        out = paths.results / cfg.run_name / f"predictions_{name}.csv"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        write_csv(out, result.rows, PREDICTION_FIELDS)
+        print(format_metrics(name, result.metrics))
+        print(f"predictions -> {out}")
 
 
 if __name__ == "__main__":

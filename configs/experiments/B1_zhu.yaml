@@ -1,0 +1,8 @@
+# B1_zhu: softmax GPT, direct answer (no_cot), trained with the Zhu et al. recipe
+# (configs/recipes/zhu.yaml: 2 layers, 12 heads x 64 = 768, constant lr 1e-4, 3-4 hops,
+# 300 epochs). Baseline, not parameter-matched. 3 seeds (seed=0,1,2 on the CLI).
+#   python -m qair.train configs/experiments/B1_zhu.yaml seed=0 train.max_minutes=170
+_base_: [../base.yaml, ../data/prosqa.yaml, ../model/softmax_gpt.yaml, ../recipes/zhu.yaml]
+exp_id: B1_zhu
+data:
+  fmt: no_cot

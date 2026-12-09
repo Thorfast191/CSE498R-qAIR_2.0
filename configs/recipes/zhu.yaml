@@ -1,0 +1,34 @@
+# Training recipe of Zhu et al. (2025), "Reasoning by Superposition", §5.1 and App. C
+# (arXiv 2505.12514v3), adapted to this codebase. It is SHARED: every model trained with
+# this recipe includes this file through `_base_` (after its model file), so the recipe
+# cannot drift between baselines and the Phase 3 models (CLAUDE.md §7, "Training recipe").
+#
+# Paper -> here:
+#   GPT-2-style decoder, 2 layers, d_model 768, from scratch -> 2 layers, 12 heads x 64 = 768
+#     (the paper uses 8 heads; our width rule d_model = n_heads * 2**n_qubits needs a
+#      power-of-2 head size, so 12 x 64 keeps the width and changes only the head count)
+#   AdamW betas (0.9, 0.95), weight decay 1e-2      -> same (decay on matrices/embeddings only)
+#   constant lr 1e-4, no warmup mentioned            -> lr_schedule constant, warmup 0
+#   batch size not stated                            -> effective batch 64 (§7, every model)
+#   "300 epochs" (stated for Coconut's multi-stage curriculum, 25 per stage; the CoT/no-CoT
+#     budget is not given separately)               -> max_epochs 300, patience off
+#   3-4-hop subset: 14,785 / 257 / 419 problems      -> train_hops 3-4 gives exactly these
+#     counts on train / valid / test; the 5-6-hop problems (valid 43, test 81) are reported
+#     as a separate held-out block (length generalisation).
+model:
+  n_qubits: 6
+  n_heads: 12
+  n_layers: 2
+data:
+  train_hops: "3-4"
+  eval_hops: all
+train:
+  lr: 1.0e-4
+  lr_schedule: constant
+  warmup_steps: 0
+  weight_decay: 0.01
+  betas: [0.9, 0.95]
+  batch_size: 64
+  max_epochs: 300
+  patience: "off"
+  ckpt_every: null      # null = a checkpoint at the end of every epoch

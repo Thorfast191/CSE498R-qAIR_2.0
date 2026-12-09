@@ -14,6 +14,9 @@ data:
   name: prosqa
   fmt: no_cot           # no_cot | cot
   train_subset: full    # full | <integer> (stratified by number of steps, fixed subset seed)
+  train_hops: all       # all | <n> | "lo-hi": reasoning-step counts kept for training
+  eval_hops: all        # all | <n> | "lo-hi": hops evaluated; trained-on hops = in-distribution,
+                        #   the others = held-out block (length generalisation)
 
 model:
   name: softmax_gpt
@@ -29,8 +32,9 @@ model:
 train:
   lr: 3.0e-4
   betas: [0.9, 0.95]
-  warmup_steps: 500
-  min_lr_ratio: 0.1
+  warmup_steps: 500     # linear warmup, 0 = none (either schedule)
+  lr_schedule: cosine   # cosine (decay to min_lr_ratio * lr) | constant
+  min_lr_ratio: 0.1     # cosine only
   weight_decay: 0.1
   batch_size: 64        # effective batch, the same for every model
   micro_batch_size: null

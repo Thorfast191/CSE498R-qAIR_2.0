@@ -9,8 +9,9 @@ A config is resolved in three layers, each overriding the one before:
    Values are parsed as YAML, so `1e-3`, `true`, `null` and `[1, 2]` work.
 
 Unknown keys and wrongly typed values raise `ConfigError`, so a typo can never be ignored
-silently. Usage: `python -m qair.config [CONFIG.yaml] [key.sub=value ...]` prints the
-resolved config, its hash, the run name and the resolved paths.
+silently. Usage: `python -m qair.config [--brief] [CONFIG.yaml] [key.sub=value ...]` prints
+the resolved config, its hash, the run name and the resolved paths (`--brief`: a short
+plain-language summary instead).
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import argparse
 import copy
 import dataclasses
 import os
+import sys
 import types
 import typing
 from dataclasses import dataclass, field
@@ -35,12 +37,21 @@ THINK_STEPS = (0, 2, 4, 8)           # allowed K for latent think steps (CLAUDE.
 N_QUBITS_RANGE = (3, 7)              # d_head = 2**n_qubits
 CIRCUIT_LAYERS_RANGE = (1, 8)
 EVAL_SPLITS = ("valid", "train")     # "train" = the (sub)set being trained on, for smoke runs
+LR_SCHEDULES = ("cosine", "constant")
 # Keys left out of the config hash: they never change what is trained (CLAUDE.md §7).
 HASH_EXCLUDE = (
     "seed", "paths", "eval",
     "train.max_minutes", "train.stop_after_steps", "train.log_every",
     "train.micro_batch_size", "train.ckpt_every", "train.wandb",
 )
+# Keys added after the first runs, left out of the hash while they hold their default
+# value, so that adding a setting never renames (and orphans) a run that already exists.
+# A default here always means "the behaviour before this key existed".
+HASH_OMIT_IF_DEFAULT: dict[str, Any] = {
+    "data.train_hops": "all",
+    "data.eval_hops": "all",
+    "train.lr_schedule": "cosine",
+}
 # Model settings a model ignores. They are left out of its run name and config hash, so
 # changing them never starts a new run folder (CLAUDE.md §7). n_qubits is used by every
 # model and is never left out. Models not listed here keep every setting (the safe side:
@@ -85,6 +96,13 @@ class DataConfig:
     # "full", or an integer: a subset of train stratified by number of steps, drawn with a
     # fixed seed so every run and every seed sees the same subset. Valid/test stay full.
     train_subset: int | str = "full"
+    # Number of reasoning steps ("hops", len(steps)) to keep: "all", one number (4) or an
+    # inclusive range ("3-4"). train_hops filters the training split (before train_subset).
+    # eval_hops picks the hops evaluated on valid/test, reported in two blocks: hops that
+    # were trained on (in-distribution: model selection and the headline number) and hops
+    # that were not (held out, e.g. 5-6 after training on 3-4: length generalisation).
+    train_hops: int | str = "all"
+    eval_hops: int | str = "all"
 
 
 @dataclass
@@ -120,8 +138,9 @@ class TrainConfig:
 
     lr: float = 3e-4
     betas: list[float] = field(default_factory=lambda: [0.9, 0.95])
-    warmup_steps: int = 500
-    min_lr_ratio: float = 0.1        # cosine decays to this fraction of lr
+    warmup_steps: int = 500          # linear warmup (0 = none), for either schedule
+    lr_schedule: str = "cosine"      # "cosine": decay to min_lr_ratio * lr; "constant": flat
+    min_lr_ratio: float = 0.1        # cosine only: decays to this fraction of lr
     weight_decay: float = 0.1        # on weight matrices and embeddings only
     batch_size: int = 64             # effective batch, the same for every model
     micro_batch_size: int | None = None  # None = batch_size; smaller -> gradient accumulation
@@ -327,6 +346,28 @@ def config_to_dict(cfg: Config) -> dict:
 # --------------------------------------------------------------------------------------
 # Public API
 # --------------------------------------------------------------------------------------
+def parse_hops(spec: int | str) -> frozenset[int] | None:
+    """The set of reasoning-step counts a `data.*_hops` setting keeps; None means all.
+
+    Accepted: "all", one number (4 or "4"), or an inclusive range "lo-hi" ("3-4").
+
+    Raises:
+        ValueError: for anything else, a range with lo > hi, or a count below 1.
+    """
+    if spec == "all":
+        return None
+    text = str(spec).strip()
+    lo, sep, hi = text.partition("-")
+    try:
+        lo_n = int(lo)
+        hi_n = int(hi) if sep else lo_n
+    except ValueError:
+        raise ValueError(f"hops must be 'all', a number or a range like '3-4', got {spec!r}") from None
+    if isinstance(spec, bool) or lo_n < 1 or hi_n < lo_n:
+        raise ValueError(f"hops must be 'all', a number >= 1 or a range lo-hi with 1 <= lo <= hi, got {spec!r}")
+    return frozenset(range(lo_n, hi_n + 1))
+
+
 def validate(cfg: Config) -> None:
     """Check the value ranges of the user-adjustable settings (CLAUDE.md section 7).
 
@@ -357,6 +398,15 @@ def validate(cfg: Config) -> None:
         errors.append(f"data.train_subset must be >= 1, got {d.train_subset}")
     if d.fmt not in FORMATS:
         errors.append(f"data.fmt must be one of {FORMATS}, got {d.fmt!r}")
+    hops: dict[str, frozenset[int] | None] = {}
+    for key in ("train_hops", "eval_hops"):
+        try:
+            hops[key] = parse_hops(getattr(d, key))
+        except ValueError as err:
+            errors.append(f"data.{key}: {err}")
+    if hops.get("train_hops") and hops.get("eval_hops") and not hops["train_hops"] & hops["eval_hops"]:
+        errors.append(f"data.eval_hops {d.eval_hops!r} shares no hops with data.train_hops {d.train_hops!r}, "
+                      "so there is no in-distribution validation set for model selection")
     if t.max_epochs < 1:
         errors.append(f"train.max_epochs must be >= 1, got {t.max_epochs}")
     if t.patience is True or (isinstance(t.patience, str) and t.patience != "off"):
@@ -369,6 +419,12 @@ def validate(cfg: Config) -> None:
         errors.append("need train.batch_size >= 1 and 1 <= train.micro_batch_size <= batch_size")
     if len(t.betas) != 2:
         errors.append(f"train.betas must have two values, got {t.betas}")
+    if t.lr_schedule not in LR_SCHEDULES:
+        errors.append(f"train.lr_schedule must be one of {LR_SCHEDULES}, got {t.lr_schedule!r}")
+    if t.lr < 0 or t.weight_decay < 0 or t.warmup_steps < 0:
+        errors.append("train.lr, train.weight_decay and train.warmup_steps must be >= 0")
+    if not 0 <= t.min_lr_ratio <= 1:
+        errors.append(f"train.min_lr_ratio must be in [0, 1], got {t.min_lr_ratio}")
     if cfg.eval.split not in ("train", "valid", "test"):
         errors.append(f"eval.split must be train, valid or test, got {cfg.eval.split!r}")
     if any(k < 1 for k in cfg.eval.shots) or cfg.eval.shot_repeats < 1:
@@ -411,17 +467,33 @@ def config_hash(cfg: Config, exclude: Iterable[str] = HASH_EXCLUDE) -> str:
     a hash and the aggregator can check they ran the same config; paths, so the hash is
     the same on a laptop and on Colab; evaluation and session-only settings, so changing
     them never orphans a half-finished run. Model settings the model ignores
-    (`unused_model_settings`, e.g. circuit_layers for softmax_gpt) are always left out too.
+    (`unused_model_settings`, e.g. circuit_layers for softmax_gpt) are always left out too,
+    and so are keys added after the first runs while they hold their default value
+    (`HASH_OMIT_IF_DEFAULT`), so existing runs keep their names.
     """
     data = config_to_dict(cfg)
     exclude = (*exclude, *(f"model.{key}" for key in unused_model_settings(cfg.model)))
     for key in exclude:
-        *parents, last = key.split(".")
-        node = data
-        for parent in parents:
-            node = node.get(parent, {})
-        node.pop(last, None)
+        _pop(data, key)
+    for key, default in HASH_OMIT_IF_DEFAULT.items():
+        _pop(data, key, only_if=default)
     return sha1_json(data)[:10]
+
+
+_MISSING = object()
+
+
+def _pop(data: dict, dotted: str, only_if: Any = _MISSING) -> bool:
+    """Remove `dotted` (e.g. "train.lr") from nested `data`; with `only_if`, only when the
+    value equals it. Returns True if a value was removed."""
+    *parents, last = dotted.split(".")
+    node = data
+    for parent in parents:
+        node = node.get(parent, {})
+    if last not in node or (only_if is not _MISSING and node[last] != only_if):
+        return False
+    del node[last]
+    return True
 
 
 def cli_config(
@@ -452,11 +524,37 @@ def cli_config(
     return load_config(files[0] if files else default_file, overrides)
 
 
+def describe(cfg: Config) -> str:
+    """A short, plain-language summary of what a config trains (printed by the notebook)."""
+    m, t, d = cfg.model, cfg.train, cfg.data
+    if m.name == "softmax_gpt":
+        what = f"standard softmax transformer, no qubits; size n={m.n_qubits} -> head {m.d_head}"
+    else:
+        what = (f"quantum-inspired model (classically simulated); n={m.n_qubits} qubits per head "
+                f"({m.d_head} amplitudes)")
+    return "\n".join([
+        f"{cfg.exp_id}: {what}",
+        f"  width {m.d_model} = {m.n_heads} heads x {m.d_head}, {m.n_layers} layers",
+        f"  lr {t.lr:g} {t.lr_schedule} (warmup {t.warmup_steps}), weight decay {t.weight_decay:g}, "
+        f"{t.max_epochs} epochs, patience {t.patience}",
+        f"  data {d.fmt}, train subset {d.train_subset}, train hops {d.train_hops}, eval hops {d.eval_hops}",
+        f"  run name: {cfg.run_name}",
+    ])
+
+
 def main(argv: list[str] | None = None) -> None:
-    """Print the resolved config, its hash, the run name and the resolved paths."""
+    """Print the resolved config, its hash, the run name and the resolved paths.
+
+    With `--brief`, print only the short summary of `describe` (used by the Colab driver).
+    """
     from qair.paths import resolve_paths  # local import: paths.py imports this module
 
-    cfg = cli_config(argv, description=main.__doc__)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    brief = "--brief" in argv
+    cfg = cli_config([a for a in argv if a != "--brief"], description=main.__doc__)
+    if brief:
+        print(describe(cfg))
+        return
     paths = resolve_paths(cfg.paths, create=False)
     print(yaml.safe_dump(config_to_dict(cfg), sort_keys=False).rstrip())
     print(f"# run_name    : {cfg.run_name}")

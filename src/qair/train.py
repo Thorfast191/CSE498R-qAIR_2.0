@@ -7,16 +7,20 @@ What one run does:
      `checkpoints/<run_name>/last.pt` exists, resume from it; if the run already finished,
      print its final metrics and exit. So re-running the same command after a Colab
      disconnect continues the same run.
-  2. Train with AdamW (decay on weight matrices and embeddings only), a linear warmup then
-     cosine decay to `min_lr_ratio * lr`, gradient clipping and, on CUDA, fp16 autocast with
+  2. Train with AdamW (decay on weight matrices and embeddings only), an optional linear
+     warmup, then either cosine decay to `min_lr_ratio * lr` or a constant lr
+     (`train.lr_schedule`), gradient clipping and, on CUDA, fp16 autocast with
      a GradScaler. The effective batch is `batch_size` for every model; a smaller
      `micro_batch_size` accumulates gradients, with the loss normalised by the number of
      supervised tokens in the whole effective batch, so accumulation is exact.
   3. Evaluate on the validation split once per epoch (or every `eval_every` steps) with the
      restricted two-candidate collapse. Keep best.pt on (accuracy, then lower LM loss).
-     Stop early after `patience` evaluations without improvement.
+     Stop early after `patience` evaluations without improvement. With `data.train_hops`
+     set, only the in-distribution hops of valid are used here.
   4. Load best.pt, evaluate the validation and test splits once (with shot sampling),
      write prediction CSVs and final.json, and append one line to results/runs.jsonl.
+     Each split is reported as an in-distribution block (`valid`, `test`) and, if some
+     evaluated hops were not trained on, a held-out block (`valid_ood`, `test_ood`).
 
 Data order is a pure function of (seed, epoch), and the learning rate a pure function of
 the global step, so a resumed run replays exactly what an uninterrupted run would do.
@@ -35,21 +39,26 @@ from typing import Any, Iterator
 import torch
 from torch import nn
 
-from qair.config import (Config, cli_config, config_hash, config_to_dict, save_config,
+from qair.config import (Config, cli_config, config_hash, config_to_dict, parse_hops, save_config,
                          unused_model_settings)
-from qair.data.dataset import IGNORE_INDEX, ProsQADataset, collate, stratified_subset
+from qair.data.dataset import (IGNORE_INDEX, ProsQADataset, collate, filter_hops, hops_label,
+                               split_by_hops, stratified_subset)
 from qair.data.preprocess import load_or_build
 from qair.data.tokenizer import WordTokenizer
-from qair.eval import PREDICTION_FIELDS, evaluate, format_metrics, strip_nan
+from qair.eval import PREDICTION_FIELDS, EvalResult, evaluate, format_metrics, strip_nan
 from qair.models.registry import build_model
 from qair.paths import Paths, resolve_paths
 from qair.utils.ckpt import (capture_rng, env_info, git_info, load_checkpoint, load_latest,
                              restore_rng, save_checkpoint)
-from qair.utils.logging import CsvLogger, append_jsonl, epoch_timing, timing_summary, write_csv
+from qair.utils.logging import (CsvLogger, append_jsonl, epoch_timing, format_minutes, timing_summary,
+                                write_csv)
 from qair.utils.params import count_real_params
 from qair.utils.seed import set_seed
 
-FULL_RUN_EPOCHS = 50  # the epoch budget of a real run, used for the time estimate
+# Epoch budget of the original section 7 recipe; only for the `est_full_min` column of
+# epoch_log.csv (kept so logs stay comparable across recipes). Printed estimates use the
+# run's own max_epochs.
+REFERENCE_EPOCHS = 50
 TRAIN_FIELDS = ("step", "epoch", "loss", "lr", "grad_norm", "scale", "tokens", "tokens_per_s", "elapsed_s")
 EVAL_FIELDS = ("step", "epoch", "split", "acc", "nll2", "lm_loss", "exact_match", "forced_end_rate",
                "best_acc", "bad_evals", "eval_s")
@@ -68,23 +77,55 @@ def pick_device() -> torch.device:
 # --------------------------------------------------------------------------------------
 @dataclass
 class Datasets:
+    """The splits of one run. `valid` and `test` hold the in-distribution hops (all hops
+    unless `data.train_hops` is set); `valid_ood` / `test_ood` hold the evaluated hops that
+    were not trained on, or are None when there are none."""
+
     tokenizer: WordTokenizer
     train: ProsQADataset
     valid: ProsQADataset
     test: ProsQADataset
+    valid_ood: ProsQADataset | None = None
+    test_ood: ProsQADataset | None = None
 
-    def by_name(self, split: str) -> ProsQADataset:
+    def by_name(self, name: str) -> ProsQADataset:
         """"train" means the training (sub)set actually trained on."""
-        return {"train": self.train, "valid": self.valid, "test": self.test}[split]
+        dataset = {"train": self.train, "valid": self.valid, "test": self.test,
+                   "valid_ood": self.valid_ood, "test_ood": self.test_ood}[name]
+        if dataset is None:
+            raise KeyError(f"no {name!r} block: every evaluated hop count was trained on")
+        return dataset
+
+    def blocks(self, split: str) -> list[tuple[str, ProsQADataset]]:
+        """The evaluation blocks of a split: itself, plus its held-out-hops block if any."""
+        out = [(split, self.by_name(split))]
+        held_out = {"valid": self.valid_ood, "test": self.test_ood}.get(split)
+        return out + ([(f"{split}_ood", held_out)] if held_out is not None else [])
 
 
 def build_datasets(cfg: Config, paths: Paths) -> Datasets:
-    """Load (or build) the shared cache and lay out the three splits in `cfg.data.fmt`."""
+    """Load (or build) the shared cache, apply the hop filters and the training subset,
+    and lay out every split in `cfg.data.fmt`.
+
+    Raises:
+        ValueError: if a filter leaves the training set or an in-distribution split empty.
+    """
     cache = load_or_build(cfg, paths).cache
     tok = WordTokenizer(cache["vocab"])
-    train = stratified_subset(cache["splits"]["train"], cfg.data.train_subset)
+    train_hops, eval_hops = parse_hops(cfg.data.train_hops), parse_hops(cfg.data.eval_hops)
+    train = filter_hops(cache["splits"]["train"], train_hops)
+    if not train:
+        raise ValueError(f"data.train_hops={cfg.data.train_hops!r} leaves no training examples")
+    train = stratified_subset(train, cfg.data.train_subset)
     make = lambda records: ProsQADataset(records, tok, cfg.data.fmt, cfg.model.max_len)  # noqa: E731
-    return Datasets(tok, make(train), make(cache["splits"]["valid"]), make(cache["splits"]["test"]))
+    blocks: dict[str, ProsQADataset | None] = {}
+    for split in ("valid", "test"):
+        in_dist, held_out = split_by_hops(cache["splits"][split], train_hops, eval_hops)
+        if not in_dist:
+            raise ValueError(f"no {split} examples with hops in both data.train_hops={cfg.data.train_hops!r} "
+                             f"and data.eval_hops={cfg.data.eval_hops!r}")
+        blocks[split], blocks[f"{split}_ood"] = make(in_dist), (make(held_out) if held_out else None)
+    return Datasets(tok, make(train), **blocks)
 
 
 def epoch_order(seed: int, epoch: int, n: int) -> list[int]:
@@ -115,11 +156,17 @@ def param_groups(model: nn.Module, weight_decay: float) -> list[dict[str, Any]]:
     return [{"params": decay, "weight_decay": weight_decay}, {"params": other, "weight_decay": 0.0}]
 
 
-def lr_at(step: int, base_lr: float, warmup: int, total: int, min_ratio: float) -> float:
-    """Linear warmup over `warmup` steps, then cosine decay to `min_ratio * base_lr` at
-    `total` steps (and flat after). `step` counts optimizer updates from 0."""
+def lr_at(step: int, base_lr: float, warmup: int, total: int, min_ratio: float,
+          schedule: str = "cosine") -> float:
+    """Linear warmup over `warmup` steps (none if 0), then either cosine decay to
+    `min_ratio * base_lr` at `total` steps (and flat after) or, for `schedule="constant"`,
+    `base_lr` throughout. `step` counts optimizer updates from 0."""
     if step < warmup:
         return base_lr * (step + 1) / warmup
+    if schedule == "constant":
+        return base_lr
+    if schedule != "cosine":
+        raise ValueError(f"unknown lr schedule {schedule!r}")
     progress = min(1.0, (step - warmup) / max(1, total - warmup))
     return base_lr * (min_ratio + (1 - min_ratio) * 0.5 * (1 + math.cos(math.pi * progress)))
 
@@ -216,7 +263,7 @@ class Trainer:
     def train_step(self, index: list[int]) -> dict[str, float]:
         """One update on the effective batch `index`, accumulating over micro-batches."""
         t = self.cfg.train
-        lr = lr_at(self.step, t.lr, t.warmup_steps, self.total_steps, t.min_lr_ratio)
+        lr = lr_at(self.step, t.lr, t.warmup_steps, self.total_steps, t.min_lr_ratio, t.lr_schedule)
         for group in self.optimizer.param_groups:
             group["lr"] = lr
         batches = list(micro_batches(self.data.train, index, self.micro))
@@ -339,7 +386,7 @@ class Trainer:
                           padded_tokens=padded, tokens_per_s=tokens / max(train_s, 1e-9),
                           loss=mean_loss, eval_acc=m["acc"] if m else None,
                           est_run_min=per_epoch * t.max_epochs / 60,
-                          est_full_min=per_epoch * FULL_RUN_EPOCHS / 60, resumed=partial_epoch)
+                          est_full_min=per_epoch * REFERENCE_EPOCHS / 60, resumed=partial_epoch)
             self.say(self.epoch_line(train_s, eval_s, tokens, mean_loss, m))
             if not t.ckpt_every and self.status == "running":
                 self.save_last()                 # end-of-epoch checkpoint
@@ -371,18 +418,19 @@ class Trainer:
         splits = [cfg.train.eval_split, "test"] if cfg.train.eval_split != "test" else ["test"]
         metrics: dict[str, Any] = {}
         for split in splits:
-            result = evaluate(self.model, self.data.by_name(split), self.device,
-                              batch_size=cfg.eval.batch_size, max_cot_tokens=cfg.eval.max_cot_tokens,
-                              max_len=cfg.model.max_len, amp=self.amp, shots=cfg.eval.shots,
-                              shot_repeats=cfg.eval.shot_repeats, seed=cfg.seed)
-            write_csv(self.results_dir / f"predictions_{split}.csv", result.rows, PREDICTION_FIELDS)
-            metrics[split] = strip_nan(result.metrics)
-            self.say(format_metrics(f"{split} @ best epoch {best['epoch']}", result.metrics))
-        m, t = cfg.model, cfg.train
-        settings = {"n_qubits": m.n_qubits, "d_model": m.d_model, "circuit_layers": m.circuit_layers,
-                    "think_steps": m.think_steps, "train_subset": cfg.data.train_subset,
-                    "train_size": len(self.data.train), "max_epochs": t.max_epochs,
-                    "patience": t.patience, "eval_split": t.eval_split}
+            for name, dataset in self.data.blocks(split):
+                result = evaluate_block(self.model, dataset, name, cfg, self.device, self.amp)
+                write_csv(self.results_dir / f"predictions_{name}.csv", result.rows, PREDICTION_FIELDS)
+                metrics[name] = strip_nan(result.metrics)
+                self.say(format_metrics(f"{name} @ best epoch {best['epoch']}", result.metrics))
+        m, t, d = cfg.model, cfg.train, cfg.data
+        settings = {"n_qubits": m.n_qubits, "n_heads": m.n_heads, "n_layers": m.n_layers,
+                    "d_model": m.d_model, "circuit_layers": m.circuit_layers,
+                    "think_steps": m.think_steps, "train_subset": d.train_subset,
+                    "train_hops": d.train_hops, "eval_hops": d.eval_hops,
+                    "train_size": len(self.data.train), "lr": t.lr, "lr_schedule": t.lr_schedule,
+                    "warmup_steps": t.warmup_steps, "weight_decay": t.weight_decay,
+                    "max_epochs": t.max_epochs, "patience": t.patience, "eval_split": t.eval_split}
         for key in unused_model_settings(m):   # as in the run name: only settings the model uses
             del settings[key]
         record = {
@@ -400,7 +448,7 @@ class Trainer:
         append_jsonl(self.paths.results / "runs.jsonl", {k: v for k, v in record.items() if k != "config"})
         self.finished = True
         self.save_last()
-        self.say(timing_summary(self.results_dir / "epoch_log.csv", t.max_epochs, FULL_RUN_EPOCHS))
+        self.say(timing_summary(self.results_dir / "epoch_log.csv", t.max_epochs))
         self.say(f"done: {self.status} after {self.epoch} epochs / {self.step} steps; "
                  f"results in {self.results_dir}")
         return record
@@ -411,6 +459,11 @@ class Trainer:
         what = (f"resuming at step {self.step} (epoch {self.epoch}, batch {self.batch_in_epoch})"
                 if resumed else "starting a new run")
         env = env_info()
+        data = self.data
+        held_out = (f"; held-out hops {hops_label(data.test_ood.records)} reported separately: "
+                    f"valid {len(data.valid_ood or [])}, test {len(data.test_ood)}"
+                    if data.test_ood is not None else "")
+        schedule = (f"cosine to {t.min_lr_ratio:g} x lr" if t.lr_schedule == "cosine" else "constant")
         return "\n".join([
             f"run {self.run_name}: {what}",
             f"  device {self.device} ({env['gpu'] or 'cpu'}), amp={self.amp}, torch {env['torch']}, "
@@ -418,8 +471,11 @@ class Trainer:
             f"  model {cfg.model.name}: d_model={cfg.model.d_model} (n_qubits={cfg.model.n_qubits}), "
             f"layers={cfg.model.n_layers}, heads={cfg.model.n_heads}, "
             f"{count_real_params(self.model):,} real parameters",
-            f"  data {cfg.data.name}/{cfg.data.fmt}: train {len(self.data.train)} "
-            f"(subset={cfg.data.train_subset}), eval on {t.eval_split} ({len(self.eval_ds)})",
+            f"  data {cfg.data.name}/{cfg.data.fmt}: train {len(data.train)} (hops "
+            f"{hops_label(data.train.records)}, subset={cfg.data.train_subset}), eval on {t.eval_split} "
+            f"({len(self.eval_ds)}, hops {hops_label(self.eval_ds.records)}){held_out}",
+            f"  optimiser AdamW lr {t.lr:g} ({schedule}, warmup {t.warmup_steps} steps), betas "
+            f"{tuple(t.betas)}, weight decay {t.weight_decay:g}, grad clip {t.grad_clip:g}",
             f"  batch {t.batch_size} (micro {self.micro}), {self.steps_per_epoch} steps/epoch, "
             f"max {t.max_epochs} epochs = {self.total_steps} steps, patience {t.patience}",
             f"  checkpoints -> {self.run_dir}",
@@ -436,8 +492,19 @@ class Trainer:
             text += (f" | {t.eval_split} acc {m['acc']:.3f} lm {m['lm_loss']:.3f} "
                      f"(best {self.best['acc']:.3f} @ epoch {self.best['epoch']}, "
                      f"{self.bad_evals}/{t.patience})")
-        return text + (f" | {per_epoch:.1f} s/epoch -> full {FULL_RUN_EPOCHS}-epoch run "
-                       f"~{per_epoch * FULL_RUN_EPOCHS / 60:.1f} min, this run <= {left:.1f} min left")
+        return text + (f" | {per_epoch:.1f} s/epoch -> {t.max_epochs}-epoch run "
+                       f"~{format_minutes(per_epoch * t.max_epochs / 60)}, <= {format_minutes(left)} left")
+
+
+def evaluate_block(model: nn.Module, dataset: ProsQADataset, name: str, cfg: Config,
+                   device: torch.device, amp: bool) -> EvalResult:
+    """Final evaluation of one block (with shot sampling). Its metrics also record which
+    hops it holds and whether they were held out of training."""
+    result = evaluate(model, dataset, device, batch_size=cfg.eval.batch_size,
+                      max_cot_tokens=cfg.eval.max_cot_tokens, max_len=cfg.model.max_len, amp=amp,
+                      shots=cfg.eval.shots, shot_repeats=cfg.eval.shot_repeats, seed=cfg.seed)
+    result.metrics.update(hops=hops_label(dataset.records), held_out=name.endswith("_ood"))
+    return result
 
 
 def train(cfg: Config, paths: Paths | None = None, quiet: bool = False) -> dict[str, Any]:

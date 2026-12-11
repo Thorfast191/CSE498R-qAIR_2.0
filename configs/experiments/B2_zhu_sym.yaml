@@ -1,0 +1,9 @@
+# B2_zhu_sym: softmax GPT with explicit chain of thought (cot: a shortest root -> target
+# path of node ids, re-drawn every epoch), on Zhu et al.'s symbolic encoding with their
+# code's recipe (configs/recipes/zhu_sym.yaml). Baseline, not parameter-matched.
+# 3 seeds (seed=0,1,2 on the CLI).
+#   python -m qair.train configs/experiments/B2_zhu_sym.yaml seed=0 train.max_minutes=170
+_base_: [../base.yaml, ../data/prosqa.yaml, ../model/softmax_gpt.yaml, ../recipes/zhu_sym.yaml]
+exp_id: B2_zhu_sym
+data:
+  fmt: cot

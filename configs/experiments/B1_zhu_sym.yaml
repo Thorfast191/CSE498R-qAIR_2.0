@@ -1,0 +1,9 @@
+# B1_zhu_sym: softmax GPT, direct answer (no_cot), on Zhu et al.'s symbolic encoding with
+# their code's recipe (configs/recipes/zhu_sym.yaml: per-epoch re-layout, batch 256,
+# dropout 0.1, betas (0.9, 0.999), tied head). Baseline, not parameter-matched.
+# 3 seeds (seed=0,1,2 on the CLI).
+#   python -m qair.train configs/experiments/B1_zhu_sym.yaml seed=0 train.max_minutes=170
+_base_: [../base.yaml, ../data/prosqa.yaml, ../model/softmax_gpt.yaml, ../recipes/zhu_sym.yaml]
+exp_id: B1_zhu_sym
+data:
+  fmt: no_cot

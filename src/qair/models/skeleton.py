@@ -33,12 +33,17 @@ def init_linear(layer: nn.Linear, std: float = INIT_STD) -> None:
 
 
 class MLP(nn.Module):
-    """Position-wise feed-forward layer: Linear -> GELU -> Linear."""
+    """Position-wise feed-forward layer: Linear -> GELU -> Linear.
 
-    def __init__(self, d_model: int, hidden: int, n_layers: int) -> None:
+    `activation="gelu_tanh"` uses GPT-2's tanh approximation of GELU instead of the exact one.
+    """
+
+    def __init__(self, d_model: int, hidden: int, n_layers: int, activation: str = "gelu") -> None:
         super().__init__()
+        if activation not in ("gelu", "gelu_tanh"):
+            raise ValueError(f"unknown activation {activation!r}")
         self.fc = nn.Linear(d_model, hidden)
-        self.act = nn.GELU()
+        self.act = nn.GELU(approximate="tanh" if activation == "gelu_tanh" else "none")
         self.proj = nn.Linear(hidden, d_model)
         init_linear(self.fc)
         init_linear(self.proj, INIT_STD / math.sqrt(2 * n_layers))  # residual projection
@@ -51,12 +56,12 @@ class Block(nn.Module):
     """Pre-LayerNorm transformer block with a plugged-in attention module."""
 
     def __init__(self, d_model: int, attention: nn.Module, mlp_hidden: int, n_layers: int,
-                 dropout: float) -> None:
+                 dropout: float, activation: str = "gelu") -> None:
         super().__init__()
         self.ln1 = nn.LayerNorm(d_model)
         self.attn = attention
         self.ln2 = nn.LayerNorm(d_model)
-        self.mlp = MLP(d_model, mlp_hidden, n_layers)
+        self.mlp = MLP(d_model, mlp_hidden, n_layers, activation)
         self.drop = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -76,11 +81,12 @@ class GPT(nn.Module):
         head: maps (B, T, d_model) to log-probabilities (B, T, vocab_size).
         mlp_hidden: MLP width; None means 4 * d_model.
         dropout: dropout on embeddings and residual branches (0 by default).
+        activation: MLP activation, "gelu" or "gelu_tanh".
     """
 
     def __init__(self, vocab_size: int, d_model: int, n_layers: int, max_len: int,
                  make_attention: Callable[[int], nn.Module], head: nn.Module,
-                 mlp_hidden: int | None = None, dropout: float = 0.0) -> None:
+                 mlp_hidden: int | None = None, dropout: float = 0.0, activation: str = "gelu") -> None:
         super().__init__()
         self.vocab_size, self.d_model, self.max_len = vocab_size, d_model, max_len
         self.tok = nn.Embedding(vocab_size, d_model)
@@ -90,7 +96,7 @@ class GPT(nn.Module):
         self.drop = nn.Dropout(dropout)
         hidden = mlp_hidden or 4 * d_model
         self.blocks = nn.ModuleList(
-            Block(d_model, make_attention(i), hidden, n_layers, dropout) for i in range(n_layers)
+            Block(d_model, make_attention(i), hidden, n_layers, dropout, activation) for i in range(n_layers)
         )
         self.ln_f = nn.LayerNorm(d_model)
         self.head = head

@@ -1,10 +1,15 @@
 """PyTorch Dataset and collate function for the cached ProsQA records (CLAUDE.md §5).
 
-The target format is chosen here, not in the cache, so every model shares one cache and
-one vocabulary:
+The input encoding (`data.format`) and the target format (`data.fmt`) are both chosen here,
+not in the cache, so every model shares one cache:
 
-    no_cot: <bos> question <ans> answer <eos>
-    cot:    <bos> question <cot> step_1 ... step_k </cot> <ans> answer <eos>
+    text, no_cot:      <bos> question <ans> answer <eos>
+    text, cot:         <bos> question <cot> step_1 ... step_k </cot> <ans> answer <eos>
+    symbolic, no_cot:  <bos> u v | ... | u v [Q] c1 c2 [R] root <ans> t <eos>
+    symbolic, cot:     <bos> u v | ... [R] root <cot> n1 ... nD </cot> <ans> t <eos>
+
+(The symbolic encoding follows Zhu et al. 2025; see `qair.data.symbolic`.) The text format
+uses the vocabulary built from the train split; the symbolic one a fixed vocabulary.
 
 Items are already shifted for next-token prediction: `input_ids = seq[:-1]` and
 `labels = seq[1:]`, with labels set to -100 wherever the target token is still part of
@@ -28,7 +33,8 @@ from typing import Any, Collection, Iterable, Sequence
 import torch
 from torch.utils.data import Dataset
 
-from qair.config import FORMATS
+from qair.config import DATA_FORMATS, FORMATS
+from qair.data.symbolic import encode_symbolic, layout_rng, shortest_path_layers, symbolic_tokenizer
 from qair.data.tokenizer import WordTokenizer
 
 IGNORE_INDEX = -100
@@ -36,15 +42,22 @@ IGNORE_INDEX = -100
 
 @dataclass(frozen=True)
 class Encoded:
-    """One problem laid out as a full token sequence."""
+    """One problem laid out as a full token sequence, with what evaluation needs.
 
-    seq: list[int]      # the whole sequence, <bos> ... <eos>
-    prompt_len: int     # len(<bos> question); generation starts after this
-    concept_pos: int    # index in `seq` of the answer's concept token
+    Everything that depends on the layout lives here (not in the cached record), because
+    the symbolic layout may change the candidate order and the token ids every epoch."""
+
+    seq: list[int]          # the whole sequence, <bos> ... <eos>
+    prompt_len: int         # len(<bos> question); generation starts after this
+    concept_pos: int        # index in `seq` of the answer's concept token
+    options: list[int]      # the two candidates' token ids, in the order the prompt shows them
+    label: int              # which option is the gold answer (0 or 1)
+    answer: list[int]       # tokens between <ans> and <eos>
+    answer_concept: int     # index of the concept token inside `answer`
 
 
 def build_sequence(record: dict, fmt: str, tok: WordTokenizer) -> Encoded:
-    """Lay out one cached record in the `no_cot` or `cot` format."""
+    """Lay out one cached record in the text encoding, `no_cot` or `cot` format."""
     if fmt not in FORMATS:
         raise ValueError(f"unknown format {fmt!r}; expected one of {FORMATS}")
     prompt = [tok.bos_id, *record["question"]]
@@ -55,7 +68,16 @@ def build_sequence(record: dict, fmt: str, tok: WordTokenizer) -> Encoded:
         before_answer = [tok.cot_id, *steps, tok.end_cot_id, tok.ans_id]
     seq = [*prompt, *before_answer, *record["answer"], tok.eos_id]
     concept_pos = len(prompt) + len(before_answer) + record["concept_pos"]
-    return Encoded(seq=seq, prompt_len=len(prompt), concept_pos=concept_pos)
+    return Encoded(seq=seq, prompt_len=len(prompt), concept_pos=concept_pos, options=list(record["options"]),
+                   label=record["label"], answer=list(record["answer"]), answer_concept=record["concept_pos"])
+
+
+def tokenizer_for(cache: dict, data_format: str) -> WordTokenizer:
+    """The tokenizer of an input encoding: the train-split vocabulary for text, the fixed
+    symbolic vocabulary for symbolic."""
+    if data_format not in DATA_FORMATS:
+        raise ValueError(f"unknown data format {data_format!r}; expected one of {DATA_FORMATS}")
+    return WordTokenizer(cache["vocab"]) if data_format == "text" else symbolic_tokenizer()
 
 
 SUBSET_SEED = 0  # fixed on purpose: every run and every seed sees the same training subset
@@ -126,28 +148,69 @@ def hops_label(records: Iterable[dict]) -> str:
 
 
 class ProsQADataset(Dataset):
-    """One split of the cached records, in one target format."""
+    """One split of the cached records, in one input encoding and one target format.
 
-    def __init__(self, records: Sequence[dict], tokenizer: WordTokenizer, fmt: str, max_len: int) -> None:
+    Args:
+        records: cached ProsQA records.
+        tokenizer: `tokenizer_for(cache, data_format)`.
+        fmt: target format, "no_cot" or "cot".
+        max_len: longest allowed model input (sequences are never truncated).
+        data_format: input encoding, "text" or "symbolic".
+        relabel: symbolic only: random node ids instead of the ProsQA index.
+        reshuffle: symbolic only: `set_epoch` re-draws every layout (edge order, candidate
+            order, chain-of-thought path, and node ids if relabelling) for each epoch.
+            Without it, every example keeps one fixed layout (as for evaluation).
+    """
+
+    def __init__(self, records: Sequence[dict], tokenizer: WordTokenizer, fmt: str, max_len: int,
+                 data_format: str = "text", relabel: bool = False, reshuffle: bool = False) -> None:
         """Lay out every record now, so an over-long sequence fails here and not mid-training.
 
         Raises:
             ValueError: if any `input_ids` would be longer than `max_len` (never truncated).
         """
+        if data_format not in DATA_FORMATS:
+            raise ValueError(f"unknown data format {data_format!r}; expected one of {DATA_FORMATS}")
+        if data_format == "text" and (relabel or reshuffle):
+            raise ValueError("relabel and reshuffle need the symbolic data format")
         self.records = records
         self.tokenizer = tokenizer
-        self.fmt = fmt
-        self.encoded = [build_sequence(r, fmt, tokenizer) for r in records]
+        self.fmt, self.data_format = fmt, data_format
+        self.relabel, self.reshuffle = relabel, reshuffle
+        self.layers = ([shortest_path_layers(r["graph"]["edges"], r["graph"]["root"], r["graph"]["target"])
+                        for r in records] if data_format == "symbolic" else None)
+        self.encoded = self._encode()
+        # Every layout of an example has the same length, so checking one layout suffices.
         too_long = [i for i, e in enumerate(self.encoded) if len(e.seq) - 1 > max_len]
         if too_long:
             longest = max(len(self.encoded[i].seq) - 1 for i in too_long)
             raise ValueError(f"{len(too_long)} sequences exceed max_len={max_len} "
                              f"(longest {longest}); increase model.max_len, never truncate")
 
+    def _encode(self, seed: int | None = None, epoch: int | None = None) -> list[Encoded]:
+        """Lay out every record: the fixed layout, or the (seed, epoch) training layout."""
+        if self.data_format == "text":
+            return [build_sequence(r, self.fmt, self.tokenizer) for r in self.records]
+        out = []
+        for r, layers in zip(self.records, self.layers):
+            ex = encode_symbolic(r, self.fmt, self.tokenizer, layers, layout_rng(r["idx"], seed, epoch),
+                                 shuffle_candidates=epoch is not None, relabel=self.relabel)
+            out.append(Encoded(seq=ex.seq, prompt_len=ex.prompt_len, concept_pos=ex.concept_pos,
+                               options=ex.options, label=ex.label, answer=ex.answer, answer_concept=0))
+        return out
+
+    def set_epoch(self, seed: int, epoch: int) -> None:
+        """Use the layouts of training epoch `epoch` (a pure function of seed and epoch, so a
+        resumed run sees exactly the same data). A no-op unless `reshuffle` is set."""
+        if self.reshuffle:
+            self.encoded = self._encode(seed, epoch)
+
     @classmethod
-    def from_cache(cls, cache: dict, split: str, fmt: str, max_len: int) -> ProsQADataset:
+    def from_cache(cls, cache: dict, split: str, fmt: str, max_len: int, data_format: str = "text",
+                   relabel: bool = False, reshuffle: bool = False) -> ProsQADataset:
         """Build a dataset from the dict returned by `qair.data.preprocess.load_or_build`."""
-        return cls(cache["splits"][split], WordTokenizer(cache["vocab"]), fmt, max_len)
+        return cls(cache["splits"][split], tokenizer_for(cache, data_format), fmt, max_len,
+                   data_format, relabel, reshuffle)
 
     def __len__(self) -> int:
         return len(self.records)
@@ -162,8 +225,8 @@ class ProsQADataset(Dataset):
             "labels": labels,
             "concept_index": enc.concept_pos - 1,  # labels[concept_index] == concept token
             "prompt_len": enc.prompt_len,
-            "options": torch.tensor(record["options"], dtype=torch.long),
-            "label": record["label"],
+            "options": torch.tensor(enc.options, dtype=torch.long),
+            "label": enc.label,
             "n_steps": record["meta"]["n_steps"],
             "n_nodes": record["meta"]["n_nodes"],
             "n_edges": record["meta"]["n_edges"],
@@ -222,7 +285,7 @@ def describe_batch(batch: dict[str, torch.Tensor], tok: WordTokenizer) -> str:
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Print one decoded, collated train batch for each target format."""
+    """Print one decoded, collated train batch for each input encoding and target format."""
     from torch.utils.data import DataLoader
 
     from qair.config import cli_config
@@ -230,12 +293,13 @@ def main(argv: list[str] | None = None) -> None:
 
     cfg = cli_config(argv, description=main.__doc__, default_file=DEFAULT_CONFIG)
     cache = load_or_build(cfg).cache
-    tok = WordTokenizer(cache["vocab"])
-    for fmt in FORMATS:
-        ds = ProsQADataset.from_cache(cache, "train", fmt, cfg.model.max_len)
-        batch = next(iter(DataLoader(ds, batch_size=2, shuffle=False, collate_fn=make_collate(tok))))
-        print(f"\n===== format: {fmt} =====")
-        print(describe_batch(batch, tok))
+    for data_format in DATA_FORMATS:
+        tok = tokenizer_for(cache, data_format)
+        for fmt in FORMATS:
+            ds = ProsQADataset.from_cache(cache, "train", fmt, cfg.model.max_len, data_format)
+            batch = next(iter(DataLoader(ds, batch_size=2, shuffle=False, collate_fn=make_collate(tok))))
+            print(f"\n===== {data_format}, {fmt} =====")
+            print(describe_batch(batch, tok))
 
 
 if __name__ == "__main__":

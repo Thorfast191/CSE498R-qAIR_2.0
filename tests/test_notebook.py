@@ -61,7 +61,7 @@ def test_default_selection_is_b1_with_default_settings() -> None:
 
 
 def test_zhu_experiments_are_offered() -> None:
-    assert {"B1", "B2", "B1_zhu", "B2_zhu"} <= set(experiments_offered())
+    assert {"B1", "B2", "B1_zhu", "B2_zhu", "B1_zhu_sym", "B2_zhu_sym"} <= set(experiments_offered())
 
 
 @pytest.mark.parametrize("experiment", experiments_offered())

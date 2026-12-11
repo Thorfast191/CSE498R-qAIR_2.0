@@ -3,7 +3,8 @@
 Attention logits are β_h · q·k / √d_head with a learnable per-head temperature
 β_h = exp(s_h), s_h = 0 at initialisation (CLAUDE.md section 6: every attention variant
 gets a learnable per-head sharpness/temperature). The output head is a plain Linear
-layer followed by log-softmax.
+layer followed by log-softmax; with `model.tie_embeddings` its weight is the input
+embedding matrix and it has no bias, as in GPT-2 (Zhu et al.'s code uses GPT-2).
 """
 from __future__ import annotations
 
@@ -47,9 +48,9 @@ class SoftmaxAttention(nn.Module):
 class LinearHead(nn.Module):
     """Linear layer + log-softmax over the vocabulary (computed in fp32)."""
 
-    def __init__(self, d_model: int, vocab_size: int) -> None:
+    def __init__(self, d_model: int, vocab_size: int, bias: bool = True) -> None:
         super().__init__()
-        self.out = nn.Linear(d_model, vocab_size)
+        self.out = nn.Linear(d_model, vocab_size, bias=bias)
         init_linear(self.out)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -57,14 +58,22 @@ class LinearHead(nn.Module):
 
 
 def build_softmax_gpt(cfg: ModelConfig, vocab_size: int) -> GPT:
-    """The softmax baseline at the configured width (d_model = n_heads * 2**n_qubits)."""
-    return GPT(
+    """The softmax baseline at the configured width (d_model = n_heads * 2**n_qubits).
+
+    With `cfg.tie_embeddings`, the head has no bias and shares its weight with the token
+    embedding (one parameter, counted once), initialised like the embedding (normal, 0.02).
+    """
+    model = GPT(
         vocab_size=vocab_size,
         d_model=cfg.d_model,
         n_layers=cfg.n_layers,
         max_len=cfg.max_len,
         make_attention=lambda _: SoftmaxAttention(cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.dropout),
-        head=LinearHead(cfg.d_model, vocab_size),
+        head=LinearHead(cfg.d_model, vocab_size, bias=not cfg.tie_embeddings),
         mlp_hidden=cfg.mlp_hidden,
         dropout=cfg.dropout,
+        activation=cfg.activation,
     )
+    if cfg.tie_embeddings:
+        model.head.out.weight = model.tok.weight
+    return model

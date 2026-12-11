@@ -91,7 +91,7 @@ qair-v2/
 │   ├── base.yaml               # shared defaults
 │   ├── data/prosqa.yaml
 │   ├── model/{softmax_gpt,quantum_gpt}.yaml
-│   ├── recipes/zhu.yaml        # a shared training recipe (section 7, "Training recipe")
+│   ├── recipes/{zhu,zhu_sym}.yaml  # shared training recipes (section 7, "Training recipe")
 │   └── experiments/            # one YAML per (model x ablation); seed set via CLI
 ├── src/qair/
 │   ├── config.py               # dataclasses + YAML loading + CLI overrides (key=value)
@@ -100,6 +100,7 @@ qair-v2/
 │   │   ├── download.py         # fetch raw ProsQA (and later ProntoQA) into raw/
 │   │   ├── tokenizer.py        # word-level vocab built from train split only
 │   │   ├── preprocess.py       # raw -> tensors, cached by config hash
+│   │   ├── symbolic.py         # symbolic graph encoding (Zhu et al. layout), from the cache
 │   │   └── dataset.py          # Dataset + collate (padding, -100 label masking)
 │   ├── layers/
 │   │   └── quantum_block.py    # ALREADY WRITTEN (see section 6). Extend, don't rewrite.
@@ -155,6 +156,30 @@ qair-v2/
   - `no_cot`: `<bos> question <ans> answer <eos>`
   - `cot`: `<bos> question <cot> steps </cot> <ans> answer <eos>`
   - Loss only on tokens after the question (labels = -100 elsewhere).
+- Two input encodings, `data.format` (2026-12-11), also chosen **in `dataset.py`** from the
+  same cache:
+  - `text` (default): the ProsQA sentences above, with the train-split word vocabulary.
+  - `symbolic`: Zhu et al.'s (2025) compact graph encoding, written by our own converter
+    (`qair.data.symbolic`) from the cached graph, citing their code
+    (github.com/Ber666/reasoning-by-superposition, commit 72d22af) but copying none of it.
+    Each node is one token "0".."30" (its index in `idx_to_symbol`), with a fixed 42-token
+    vocabulary (our 8 special tokens, 31 node tokens, `|`, `[Q]`, `[R]`):
+    - prompt: `<bos> u v | u v | ... | u v [Q] c1 c2 [R] root` (edges "u is a v",
+      the two candidates, the entity node)
+    - `no_cot`: prompt `<ans> t <eos>`; `cot`: prompt `<cot> n1 ... nD </cot> <ans> t <eos>`,
+      with n1 ... nD a shortest root→target path (D = `len(steps)` on every problem, checked)
+    - Differences from their layout: `<bos>` for their leading `<eos>`, `<ans>` for `[A]`,
+      and the `<cot>`/`</cot>` markers (they have none), kept so the protocol below and the
+      forced-ending rate are the same in both encodings.
+    - `data.reshuffle_each_epoch` (as their code does): training re-draws the edge order,
+      the candidate order and the CoT path every epoch, as a pure function of
+      (seed, epoch, example), so resume stays exact. Evaluation (and evaluating on train)
+      always uses one fixed layout per example, with the candidates in question order.
+    - `data.relabel_nodes` (default off): random distinct node ids per example. ProsQA's
+      own numbering follows the graph's order, so "pick the larger id" scores about 58%;
+      relabelling removes that leak.
+    - Sequences: mean about 116 tokens (`no_cot`) / 121 (`cot`), max 201, vs about 225 for
+      `text`.
 - Metric (the same for **every** model): **restricted collapse** over the two candidates
   {target, neg_target}. At the answer's concept-token position, p is renormalised over the
   two candidate tokens and the larger one is the prediction. This is the reported accuracy,
@@ -167,6 +192,24 @@ qair-v2/
   - `cot`: greedy generation up to `</cot>`. If there is no `</cot>` after 128 generated
     tokens, force `</cot>`. Then force `<ans> <entity> is a` and apply the same
     2-candidate collapse. Log the rate of forced endings per run.
+  - `symbolic`: the same, except that the answer is the single node token right after
+    `<ans>` (no forced prefix), so the collapse is read there.
+- **Rule-based reference, in every evaluation block** (decided 2026-12-11). "Fewer
+  parents": pick the candidate with fewer incoming edges (a tie counts as half right). It
+  needs no reasoning and works in both encodings. Each block reports `rule_acc` (the rule's
+  accuracy) and **`acc_rule_wrong`, the model's accuracy on the problems where the rule
+  picks the wrong candidate: a headline metric in every report**, next to `acc`. A model
+  that only counts parents scores 0 there. Its n is small, so always report it:
+
+  | block (3-4 training hops) | n | rule_acc | n where the rule is wrong |
+  |---|---|---|---|
+  | valid (3-4) | 257 | 64.6% | 51 |
+  | valid_ood (5-6) | 43 | 79.1% | **0** (`acc_rule_wrong` undefined) |
+  | test (3-4) | 419 | 65.2% | 82 |
+  | test_ood (5-6) | 81 | 71.6% | 7 |
+
+  So the floor to beat is about 65%, not 50%, and the held-out 5-6-hop blocks are *easier*
+  for the rule than the in-distribution ones.
 - Cache: **one shared, format-independent cache** holding token-id segments (question,
   steps, answer), the two option token ids **in question order** plus which one is the
   answer, the concept-token index inside the answer, the graph (`idx_to_symbol`, `edges`,
@@ -317,6 +360,8 @@ Resolved decisions (2026-12-08):
 | B1 | softmax GPT, `no_cot` | direct-answer baseline (original recipe; memorised, see section 12) | | P1 |
 | B1_zhu | softmax GPT, `no_cot`, Zhu et al. recipe (`configs/recipes/zhu.yaml`) | recipe check: can a baseline learn ProsQA from scratch at all? | | P1 |
 | B2_zhu | softmax GPT, `cot`, Zhu et al. recipe | recipe check with explicit CoT | | P1 |
+| B1_zhu_sym | softmax GPT, `no_cot`, symbolic encoding, Zhu et al. recipe as their code runs it (`configs/recipes/zhu_sym.yaml`) | input-format check: does the baseline learn ProsQA on their encoding? | | P1 |
+| B2_zhu_sym | softmax GPT, `cot` (shortest path of node ids), symbolic, `zhu_sym` recipe | the same with explicit CoT | | P1 |
 | A5 | **parameter-matched classical**: softmax GPT with only the MLP hidden width resized (wider or narrower, as needed) to Q1-circuit's real-DOF count | **the key control** | Q1-circuit | P1 |
 | A1 | Q1-circuit with coefficients \|a\|: Born(\|a\|) | no phase in the attention coefficients, so no destructive interference from them | Q1-circuit | P1 |
 | A7 | Q1-circuit with `early_collapse` (top-1 basis projection per head after every layer, straight-through) | "collapse like CoT" control | Q1-circuit | P1 |
@@ -378,8 +423,27 @@ Pick the best checkpoint on **valid**, report on **test** once.
   - Weight decay only on weight matrices and embeddings, as for every model here.
   - Tokens: the paper makes each graph node its own token; our word-level vocabulary
     (section 5) does the same (every symbol is one word).
-  - Reference numbers: CoT and no-CoT reach about 75% (chance 50%), Coconut near-perfect;
-    a 12-layer CoT model reaches 83%.
+  - Reference numbers: CoT and no-CoT reach about 75% (chance 50%; the fewer-parents rule
+    alone scores about 65%, section 5), Coconut near-perfect; a 12-layer CoT model reaches 83%.
+  - **`zhu_sym`** (`configs/recipes/zhu_sym.yaml`, decided 2026-12-11): B1_zhu_sym,
+    B2_zhu_sym. `zhu.yaml` plus what Zhu et al.'s **code** does (read at commit 72d22af):
+    symbolic encoding re-laid out every epoch; batch **256 per optimizer step** (128 per GPU
+    × 2 GPUs under torchrun, gradients averaged; about 58 steps per epoch); dropout 0.1 on
+    embeddings, attention and residual branches; AdamW betas **(0.9, 0.999)** (torch's
+    default; the paper says 0.95); weight decay 0.01 on **all** parameters; no gradient
+    clipping; output head tied to the token embedding with no bias; tanh-approximate GELU.
+    Their data files are exactly our 3-4-hop problems (same counts, same order).
+  - Deviations of `zhu_sym` from their code: 12 heads × 64 (they use 8 × 96; our width
+    rule), fp16 autocast on the T4 (they train in fp32), the `<bos>`/`<ans>`/`<cot>` tokens
+    above, 512 learned positions (they have 1024; sequences are at most 201), the loss
+    averaged over the whole effective batch's answer tokens (theirs: per GPU, then averaged
+    over the 2 GPUs; equal for `no_cot`, where every example has 3 loss tokens), and the
+    metric: our 2-candidate collapse with `<ans>` forced, where they generate greedily
+    (batch 1, up to 64 tokens) and compare the text after the last `[A]` with the target
+    (our greedy exact match is the closest secondary metric). They pick the best
+    checkpoint by hand on valid accuracy; we do it automatically (`best.pt`).
+  - B1_zhu vs B1_zhu_sym changes 9 settings at once (encoding, re-layout, batch, dropout,
+    betas, decay set, clipping, tied head, GELU form). Attribution runs: later, optional.
 - **Hop filters and model selection.** `data.train_hops` filters training (before
   `train_subset`). `data.eval_hops` picks the hops evaluated (default all). Valid and test
   are each reported as two blocks: in-distribution (evaluated hops that were trained on:
@@ -394,7 +458,10 @@ Pick the best checkpoint on **valid**, report on **test** once.
   (tested within ±1% at 4 heads × 4 layers and at 12 heads × 2 layers).
 - Expected T4 time of a 300-epoch Zhu-recipe run: about 4 h (B1_zhu) to 5 h (B2_zhu), so
   run with `train.max_minutes=170` and resume. The first epoch's log line gives the measured
-  estimate.
+  estimate. `zhu_sym` runs need about 0.53× B*_zhu's training compute per epoch (padded
+  tokens 2.5M vs 4.6M) and a much shorter CoT generation at evaluation (about 5 tokens), so
+  about 2 h each (B1_zhu_sym and B2_zhu_sym alike); re-laying out an epoch costs about
+  0.3 s on CPU.
 
 ### User-adjustable settings (config keys and CLI overrides, validated)
 
@@ -413,6 +480,16 @@ Pick the best checkpoint on **valid**, report on **test** once.
 | `train.weight_decay` | number ≥ 0 | 0.1 (Zhu recipe: 0.01) | On weight matrices and embeddings only. Hashed, not in the run name. |
 | `data.train_hops` | `all`, a number, or `"lo-hi"` | `all` (Zhu recipe: `"3-4"`) | Hop = number of gold steps. Filters training, before `train_subset`. Hashed, not in the run name. |
 | `data.eval_hops` | `all`, a number, or `"lo-hi"` | `all` | Hops evaluated on valid/test, reported as an in-distribution block (also trained on) and a held-out block (`*_ood`, not trained on). Must overlap `train_hops`. Hashed, not in the run name. |
+| `data.format` | `text`, `symbolic` | `text` (`zhu_sym`: `symbolic`) | Input encoding (section 5). Not to be confused with `data.fmt` (`no_cot`/`cot`). Hashed, not in the run name. |
+| `data.reshuffle_each_epoch` | bool | false (`zhu_sym`: true) | Symbolic only: new edge order, candidate order and CoT path every training epoch. Hashed. |
+| `data.relabel_nodes` | bool | false | Symbolic only: random node ids per example (removes the node-index leak). Hashed. |
+| `model.dropout` | [0, 1) | 0 (`zhu_sym`: 0.1) | Embeddings, attention and residual branches. Hashed. |
+| `model.tie_embeddings` | bool | false (`zhu_sym`: true) | Softmax head = token embedding matrix, no bias. Hashed. |
+| `model.activation` | `gelu`, `gelu_tanh` | `gelu` (`zhu_sym`: `gelu_tanh`) | MLP activation (shared skeleton). Hashed. |
+| `train.betas` | two numbers | (0.9, 0.95) (`zhu_sym`: (0.9, 0.999)) | AdamW betas. Hashed. |
+| `train.weight_decay_params` | `matrices`, `all` | `matrices` (`zhu_sym`: `all`) | Which parameters get weight decay. Hashed. |
+| `train.grad_clip` | number > 0, or `null` | 1.0 (`zhu_sym`: `null`) | `null` = no clipping (the norm is still logged). Hashed. |
+| `train.batch_size` | integer ≥ 1 | 64 (`zhu_sym`: 256) | Effective batch per optimizer step; `train.micro_batch_size` splits it (exact accumulation). Hashed. |
 
 In the Colab form (cell 3), blank fields keep the experiment config's value, so picking
 B1_zhu with an untouched form reproduces `configs/experiments/B1_zhu.yaml` exactly (tested).
@@ -435,7 +512,11 @@ the `exp_id` (e.g. `B1_zhu`) names the recipe. Keys added after the first runs a
 of the hash while they hold their default (`qair.config.HASH_OMIT_IF_DEFAULT`; a default
 always means the behaviour before the key existed), so adding a setting never renames an
 existing run. A test pins the names of the two finished Drive runs
-(`B1_q6_nfull_e50poff_41f185_s0`, `B2_q6_nfull_e50poff_8c8c18_s0`).
+(`B1_q6_nfull_e50poff_41f185_s0`, `B2_q6_nfull_e50poff_8c8c18_s0`), and another the
+default names of B1, B2, B1_zhu (`B1_zhu_q6_nfull_e300poff_4842b6_s0`, the finished Drive
+run) and B2_zhu, all unchanged by the 2026-12-11 keys (`data.format`,
+`data.reshuffle_each_epoch`, `data.relabel_nodes`, `model.tie_embeddings`,
+`model.activation`, `train.weight_decay_params`, all in `HASH_OMIT_IF_DEFAULT`).
 
 ## 8. Training infrastructure requirements
 
@@ -490,6 +571,10 @@ existing run. A test pins the names of the two finished Drive runs
      `n_layers`, `n_heads`, `lr_schedule`, `weight_decay`, `train_hops`, `eval_hops`; the
      Zhu-recipe configs B1_zhu/B2_zhu; held-out-hop evaluation blocks; the
      `DRIVE_FOLDER`/`RUN_GROUP` notebook fields and blank-means-config form fields.
+   - 2c (2026-12-11), **symbolic input encoding:** after B1_zhu memorised (section 12): the
+     reference-code investigation, `data.format`, `reshuffle_each_epoch`, `relabel_nodes`,
+     the `zhu_sym` recipe settings (tied head, tanh GELU, decay set, optional clipping),
+     B1_zhu_sym/B2_zhu_sym, the rule-based reference metrics, and `smoke_sym.yaml`.
 3. **Quantum model:** all model changes in section 6. That means `quantum_gpt.py` via the
    registry, the fp32 autocast guard, circuit gates plus the PennyLane equivalence test,
    per-head sharpness β, the Pauli readout (unnormalised, plus ‖ψ‖²) for both gate types and
@@ -548,3 +633,29 @@ when an experiment has established it.
     explanations: model shape, lr, weight decay, epoch budget or schedule. B1_zhu / B2_zhu
     test the Zhu et al. recipe as a whole, not any one of these settings.
   - One seed each; not a reported result. The configs and Drive results are kept.
+- **2026-12-11: B1_zhu (natural-language format, Zhu recipe, 300 epochs): memorisation, no
+  generalisation.**
+  - Setup: `configs/experiments/B1_zhu.yaml` (2 layers, 12 heads × 64, constant lr 1e-4, no
+    warmup, weight decay 0.01, batch 64, 3-4 hops, 300 epochs, patience off), seed 0, run
+    `B1_zhu_q6_nfull_e300poff_4842b6_s0`.
+  - Valid accuracy (3-4 hops, n = 257) stayed at 45-53% from epoch 94 to 293. The best was
+    58.0% at epoch 93, within noise for n = 257 (one standard error ≈ 3.1 points).
+  - Validation loss rose from 0.56 to about 0.85 while the training loss fell to about 0.001.
+  - So the original recipe's failure (entry above) is not fixed by the Zhu training recipe
+    alone. Suspected cause, not yet tested: the input format (Zhu et al. train on a compact
+    symbolic graph encoding, not on sentences). One seed; not a reported result.
+- **2026-12-11: Zhu et al.'s code differs from both our setup and their paper; a one-line
+  rule scores about 65%.** (Read-only investigation of
+  github.com/Ber666/reasoning-by-superposition at commit 72d22af; no run.)
+  - Their data files are exactly our 3-4-hop problems, and our shortest-path layers
+    reproduce their `neighbor_k` field on every problem.
+  - Beyond the symbolic encoding, their code re-draws the edge order, the candidate order
+    and the CoT path every epoch, and uses batch 256 per step, dropout 0.1 and AdamW betas
+    (0.9, 0.999) (the paper says 0.95). Our B1_zhu had none of these. Which of them matters
+    is not established; B1_zhu_sym / B2_zhu_sym test them together (section 7).
+  - "Fewer parents" (pick the candidate with fewer incoming edges) scores 64.6% on valid
+    3-4 hops and 65.2% on test 3-4 (71.6% on test 5-6). B1_zhu's best valid accuracy
+    (58.0%) is below it. "Larger node index" scores about 58% in the symbolic numbering.
+  - So `acc_rule_wrong` (accuracy where the rule fails) is now reported in every block
+    and treated as a headline metric (section 5), and `data.relabel_nodes` exists to check
+    the index leak.

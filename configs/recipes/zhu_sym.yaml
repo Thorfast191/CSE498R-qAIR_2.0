@@ -1,0 +1,29 @@
+# Zhu et al. (2025) recipe as their CODE runs it, on their symbolic input encoding.
+# Reference: github.com/Ber666/reasoning-by-superposition (commit 72d22af; `run.py`,
+# `dataset.py`, `args/prosqa_coconut_2l_8h_768d.yaml`, `configs/symbol-2layer-8head-768dim.json`).
+# Builds on recipes/zhu.yaml (2 layers, d_model 768, constant lr 1e-4, no warmup, weight
+# decay 0.01, 3-4 hops, 300 epochs, patience off) and changes what their code does
+# differently from our reading of the paper (decided 2026-12-11, CLAUDE.md §7):
+#   input: symbolic graph encoding (node ids, edge list, [Q] c1 c2 [R] root), re-laid out
+#     every epoch (edge order, candidate order, chain-of-thought path)
+#   batch: 128 per GPU x 2 GPUs (torchrun, gradients averaged) = 256 per optimizer step
+#   dropout 0.1 on embeddings, attention and residual branches (GPT-2 config)
+#   AdamW betas (0.9, 0.999) (torch default; the paper says 0.95), weight decay on ALL
+#     parameters, no gradient clipping
+#   output head tied to the token embedding (no bias), tanh-approximate GELU (GPT-2)
+# Kept, and recorded as deviations: 12 heads x 64 (they use 8 x 96; our width rule needs
+# a power-of-2 head size) and fp16 autocast on the T4 (they train in fp32).
+_base_: zhu.yaml
+model:
+  dropout: 0.1
+  tie_embeddings: true
+  activation: gelu_tanh
+data:
+  format: symbolic
+  reshuffle_each_epoch: true
+  relabel_nodes: false
+train:
+  betas: [0.9, 0.999]
+  weight_decay_params: all
+  grad_clip: null
+  batch_size: 256

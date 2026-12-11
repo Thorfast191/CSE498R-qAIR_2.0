@@ -17,6 +17,9 @@ data:
   train_hops: all       # all | <n> | "lo-hi": reasoning-step counts kept for training
   eval_hops: all        # all | <n> | "lo-hi": hops evaluated; trained-on hops = in-distribution,
                         #   the others = held-out block (length generalisation)
+  format: text          # input encoding: text (sentences) | symbolic (Zhu et al. graph encoding)
+  reshuffle_each_epoch: false  # symbolic only: new edge/candidate order and CoT path every epoch
+  relabel_nodes: false  # symbolic only: random node ids instead of the ProsQA index
 
 model:
   name: softmax_gpt
@@ -26,6 +29,8 @@ model:
   max_len: 512
   mlp_hidden: null      # null -> 4 * d_model
   dropout: 0.0
+  tie_embeddings: false # output head shares the input embedding matrix (no bias)
+  activation: gelu      # gelu (exact) | gelu_tanh (GPT-2's approximation)
   circuit_layers: 4     # 1..8, circuit gates only (Phase 3)
   think_steps: 0        # 0 | 2 | 4 | 8 (Phase 3); must be 0 for softmax_gpt
 
@@ -36,6 +41,7 @@ train:
   lr_schedule: cosine   # cosine (decay to min_lr_ratio * lr) | constant
   min_lr_ratio: 0.1     # cosine only
   weight_decay: 0.1
+  weight_decay_params: matrices  # matrices (weight matrices + embeddings) | all
   batch_size: 64        # effective batch, the same for every model
   micro_batch_size: null
   grad_clip: 1.0

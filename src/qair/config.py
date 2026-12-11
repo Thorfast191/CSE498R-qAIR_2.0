@@ -33,6 +33,9 @@ from qair.utils.hashing import sha1_json
 BASE_KEY = "_base_"
 T = TypeVar("T")
 FORMATS = ("no_cot", "cot")          # target formats (applied in qair.data.dataset)
+DATA_FORMATS = ("text", "symbolic")  # input encodings (applied in qair.data.dataset)
+ACTIVATIONS = ("gelu", "gelu_tanh")  # MLP activation: exact GELU, or GPT-2's tanh approximation
+WEIGHT_DECAY_PARAMS = ("matrices", "all")
 THINK_STEPS = (0, 2, 4, 8)           # allowed K for latent think steps (CLAUDE.md §6)
 N_QUBITS_RANGE = (3, 7)              # d_head = 2**n_qubits
 CIRCUIT_LAYERS_RANGE = (1, 8)
@@ -51,6 +54,12 @@ HASH_OMIT_IF_DEFAULT: dict[str, Any] = {
     "data.train_hops": "all",
     "data.eval_hops": "all",
     "train.lr_schedule": "cosine",
+    "data.format": "text",
+    "data.reshuffle_each_epoch": False,
+    "data.relabel_nodes": False,
+    "train.weight_decay_params": "matrices",
+    "model.tie_embeddings": False,
+    "model.activation": "gelu",
 }
 # Model settings a model ignores. They are left out of its run name and config hash, so
 # changing them never starts a new run folder (CLAUDE.md §7). n_qubits is used by every
@@ -103,6 +112,17 @@ class DataConfig:
     # that were not (held out, e.g. 5-6 after training on 3-4: length generalisation).
     train_hops: int | str = "all"
     eval_hops: int | str = "all"
+    # Input encoding (not to be confused with `fmt`, the target format). "text": the
+    # ProsQA sentences. "symbolic": the compact graph encoding of Zhu et al. (2025), built
+    # from the cached graph: node ids, an edge list and [Q]/[R] markers (qair.data.symbolic).
+    format: str = "text"
+    # Symbolic only. Re-draw the edge order, the candidate order and the chain-of-thought
+    # path (one of the shortest paths) every epoch, as a pure function of (seed, epoch,
+    # example). Evaluation always uses one fixed layout per example.
+    reshuffle_each_epoch: bool = False
+    # Symbolic only. Give the nodes random ids instead of their ProsQA index (which follows
+    # the graph's order and leaks the answer: "larger id" scores about 58%).
+    relabel_nodes: bool = False
 
 
 @dataclass
@@ -120,6 +140,8 @@ class ModelConfig:
     max_len: int = 512
     mlp_hidden: int | None = None  # None -> 4 * d_model (A5 resizes it to match parameters)
     dropout: float = 0.0
+    tie_embeddings: bool = False   # output head = input embedding matrix (no bias), as in GPT-2
+    activation: str = "gelu"       # MLP activation: "gelu" (exact) or "gelu_tanh" (GPT-2's)
     circuit_layers: int = 4        # circuit gates only (Phase 3)
     think_steps: int = 0           # latent think steps K (Phase 3); 0 for the baselines
 
@@ -141,10 +163,11 @@ class TrainConfig:
     warmup_steps: int = 500          # linear warmup (0 = none), for either schedule
     lr_schedule: str = "cosine"      # "cosine": decay to min_lr_ratio * lr; "constant": flat
     min_lr_ratio: float = 0.1        # cosine only: decays to this fraction of lr
-    weight_decay: float = 0.1        # on weight matrices and embeddings only
+    weight_decay: float = 0.1
+    weight_decay_params: str = "matrices"  # "matrices": weight matrices and embeddings; "all"
     batch_size: int = 64             # effective batch, the same for every model
     micro_batch_size: int | None = None  # None = batch_size; smaller -> gradient accumulation
-    grad_clip: float = 1.0
+    grad_clip: float | None = 1.0    # max gradient norm; null = no clipping (norm still logged)
     max_epochs: int = 50
     # Evaluations without improvement, or "off". YAML 1.1 reads a bare `off` as false, so
     # false is accepted too and normalised to "off" (`__post_init__`).
@@ -404,6 +427,19 @@ def validate(cfg: Config) -> None:
             hops[key] = parse_hops(getattr(d, key))
         except ValueError as err:
             errors.append(f"data.{key}: {err}")
+    if d.format not in DATA_FORMATS:
+        errors.append(f"data.format must be one of {DATA_FORMATS}, got {d.format!r}")
+    elif d.format != "symbolic" and (d.reshuffle_each_epoch or d.relabel_nodes):
+        errors.append("data.reshuffle_each_epoch and data.relabel_nodes need data.format=symbolic")
+    if m.activation not in ACTIVATIONS:
+        errors.append(f"model.activation must be one of {ACTIVATIONS}, got {m.activation!r}")
+    if not 0 <= m.dropout < 1:
+        errors.append(f"model.dropout must be in [0, 1), got {m.dropout}")
+    if t.grad_clip is not None and not t.grad_clip > 0:
+        errors.append(f"train.grad_clip must be > 0 or null (no clipping), got {t.grad_clip}")
+    if t.weight_decay_params not in WEIGHT_DECAY_PARAMS:
+        errors.append(f"train.weight_decay_params must be one of {WEIGHT_DECAY_PARAMS}, "
+                      f"got {t.weight_decay_params!r}")
     if hops.get("train_hops") and hops.get("eval_hops") and not hops["train_hops"] & hops["eval_hops"]:
         errors.append(f"data.eval_hops {d.eval_hops!r} shares no hops with data.train_hops {d.train_hops!r}, "
                       "so there is no in-distribution validation set for model selection")
@@ -532,12 +568,19 @@ def describe(cfg: Config) -> str:
     else:
         what = (f"quantum-inspired model (classically simulated); n={m.n_qubits} qubits per head "
                 f"({m.d_head} amplitudes)")
+    extras = [f"dropout {m.dropout:g}"] + (["tied head"] if m.tie_embeddings else []) + \
+        (["tanh GELU"] if m.activation == "gelu_tanh" else [])
+    layout = (", re-laid out every epoch" if d.reshuffle_each_epoch else "") + \
+        (", random node ids" if d.relabel_nodes else "")
+    clip = "off" if t.grad_clip is None else f"{t.grad_clip:g}"
     return "\n".join([
         f"{cfg.exp_id}: {what}",
-        f"  width {m.d_model} = {m.n_heads} heads x {m.d_head}, {m.n_layers} layers",
-        f"  lr {t.lr:g} {t.lr_schedule} (warmup {t.warmup_steps}), weight decay {t.weight_decay:g}, "
-        f"{t.max_epochs} epochs, patience {t.patience}",
-        f"  data {d.fmt}, train subset {d.train_subset}, train hops {d.train_hops}, eval hops {d.eval_hops}",
+        f"  width {m.d_model} = {m.n_heads} heads x {m.d_head}, {m.n_layers} layers, {', '.join(extras)}",
+        f"  lr {t.lr:g} {t.lr_schedule} (warmup {t.warmup_steps}), batch {t.batch_size}, "
+        f"betas {tuple(t.betas)}, weight decay {t.weight_decay:g} ({t.weight_decay_params}), grad clip {clip}",
+        f"  {t.max_epochs} epochs, patience {t.patience}",
+        f"  data {d.format} {d.fmt}{layout}, train subset {d.train_subset}, train hops {d.train_hops}, "
+        f"eval hops {d.eval_hops}",
         f"  run name: {cfg.run_name}",
     ])
 

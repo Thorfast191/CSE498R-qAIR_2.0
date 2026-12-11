@@ -1,0 +1,23 @@
+# CPU smoke run of the symbolic pipeline: a tiny B2_zhu_sym (symbolic encoding, cot, with
+# every zhu_sym setting: per-epoch re-layout, dropout 0.1, tied head, tanh GELU, betas
+# (0.9, 0.999), decay on all parameters, no clipping), d_model = 4 heads x 2**4 = 64,
+# 2 layers, on 100 stratified 3-4-hop training problems, evaluated on the same 100 (in
+# their fixed layout). Not an experiment; never reported.
+#   python -m qair.train configs/experiments/smoke_sym.yaml
+# Overfit check (should reach ~100%): turn off the re-layout and dropout:
+#   python -m qair.train configs/experiments/smoke_sym.yaml data.reshuffle_each_epoch=false model.dropout=0
+_base_: B2_zhu_sym.yaml
+exp_id: smoke_sym
+data:
+  train_subset: 100
+model:
+  n_qubits: 4
+  n_heads: 4
+  n_layers: 2
+train:
+  batch_size: 20
+  lr: 3.0e-3
+  max_epochs: 300
+  patience: "off"
+  eval_split: train
+  target_acc: 1.0

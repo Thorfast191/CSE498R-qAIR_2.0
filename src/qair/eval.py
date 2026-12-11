@@ -28,6 +28,15 @@ Secondary metrics
     shots (eval only): k samples from the two-candidate distribution, majority vote, a
         seeded coin for ties; accuracy as mean ± sample std over `shot_repeats` repeats.
 
+Rule-based reference (every block)
+    "Fewer parents": pick the candidate with fewer incoming edges in the problem's graph
+    (a tie counts as half right). It needs no reasoning, yet scores about 65% on 3-4-hop
+    test problems and 72% on 5-6-hop ones, so chance (50%) is not the right floor.
+    rule_acc: the rule's accuracy on the block (model independent).
+    acc_rule_wrong: the model's accuracy on the problems where the rule picks the wrong
+        candidate (n_rule_wrong of them). A HEADLINE metric: a model that only counts
+        parents scores 0 there, so it isolates reasoning from this shortcut.
+
 Hop blocks
     With `data.train_hops` set (e.g. 3-4), valid and test are each reported as two blocks:
     `<split>` holds the hops the model was trained on (in-distribution: model selection
@@ -58,7 +67,8 @@ from qair.data.tokenizer import WordTokenizer
 NODE_BINS = ((None, 21), (22, 23), (24, None))
 EDGE_BINS = ((None, 33), (34, 38), (39, None))
 PREDICTION_FIELDS = ("idx", "n_steps", "n_nodes", "n_edges", "option_0", "option_1", "label",
-                     "pred", "correct", "p_gold", "exact_match", "forced_end", "cot_tokens", "cot")
+                     "pred", "correct", "p_gold", "exact_match", "forced_end", "cot_tokens",
+                     "parents_target", "parents_neg", "rule_correct", "cot")
 
 
 @dataclass
@@ -82,6 +92,20 @@ def restricted_collapse(logp: torch.Tensor, options: torch.Tensor) -> torch.Tens
         (N, 2) log-probabilities that sum (in probability) to 1 per row.
     """
     return logp.gather(-1, options).float().log_softmax(-1)
+
+
+def parent_counts(graph: dict) -> tuple[int, int]:
+    """Number of incoming edges ("parents") of the target and of the wrong candidate."""
+    target, neg = graph["target"], graph["neg_target"]
+    heads = [v for _, v in graph["edges"]]
+    return heads.count(target), heads.count(neg)
+
+
+def fewer_parents_rule(graph: dict) -> float:
+    """1.0 if the "fewer parents" rule picks the target, 0.0 if it picks the wrong
+    candidate, 0.5 on a tie (a coin flip)."""
+    target, neg = parent_counts(graph)
+    return 1.0 if target < neg else 0.0 if target > neg else 0.5
 
 
 def answer_exact_match(logp: torch.Tensor, answer_labels: torch.Tensor) -> torch.Tensor:
@@ -226,18 +250,19 @@ def evaluate(model: nn.Module, dataset: ProsQADataset, device: torch.device, *,
         lm_tokens += int((gold["labels"] != IGNORE_INDEX).sum())
 
         records = [dataset.records[i] for i in index]
-        prompts = [dataset.encoded[i].seq[: dataset.encoded[i].prompt_len] for i in index]
+        layouts = [dataset.encoded[i] for i in index]          # this split's (fixed) layouts
+        prompts = [e.seq[: e.prompt_len] for e in layouts]
         if fmt == "no_cot":
             chains, forced = [[] for _ in index], [False] * len(index)
-            seqs = [dataset.encoded[i].seq for i in index]
+            seqs = [e.seq for e in layouts]
             ans_pos = [len(p) for p in prompts]
         else:
-            budgets = [cot_budget(len(p), len(r["answer"]), max_cot_tokens, max_len)
-                       for p, r in zip(prompts, records)]
+            budgets = [cot_budget(len(p), len(e.answer), max_cot_tokens, max_len)
+                       for p, e in zip(prompts, layouts)]
             with autocast:
                 chains, forced = generate_cot(model, prompts, budgets, tok, device)
-            seqs = [[*p, tok.cot_id, *c, tok.end_cot_id, tok.ans_id, *r["answer"], tok.eos_id]
-                    for p, c, r in zip(prompts, chains, records)]
+            seqs = [[*p, tok.cot_id, *c, tok.end_cot_id, tok.ans_id, *e.answer, tok.eos_id]
+                    for p, c, e in zip(prompts, chains, layouts)]
             ans_pos = [len(p) + 1 + len(c) + 1 for p, c in zip(prompts, chains)]
             inputs = torch.full((len(seqs), max(len(s) for s in seqs) - 1), tok.pad_id,
                                 dtype=torch.long, device=device)
@@ -250,7 +275,7 @@ def evaluate(model: nn.Module, dataset: ProsQADataset, device: torch.device, *,
         answer_labels = torch.full(logp.shape[:2], IGNORE_INDEX, dtype=torch.long, device=device)
         for row, (s, a) in enumerate(zip(seqs, ans_pos)):
             answer_labels[row, a: len(s) - 1] = torch.tensor(s[a + 1:], device=device)
-        concept = torch.tensor([a + r["concept_pos"] for a, r in zip(ans_pos, records)], device=device)
+        concept = torch.tensor([a + e.answer_concept for a, e in zip(ans_pos, layouts)], device=device)
         rows_t = torch.arange(len(index), device=device)
         two = restricted_collapse(logp[rows_t, concept], gold["options"])   # (N, 2) log-probs
         pred = two.argmax(-1)
@@ -258,20 +283,27 @@ def evaluate(model: nn.Module, dataset: ProsQADataset, device: torch.device, *,
         p_gold = two.exp()[rows_t, label]
         em = answer_exact_match(logp, answer_labels)
         nll2 -= float(two[rows_t, label].sum())
-        for j, record in enumerate(records):
+        for j, (record, e) in enumerate(zip(records, layouts)):
+            parents_target, parents_neg = parent_counts(record["graph"])
             rows.append({
                 "idx": record["idx"], **{k: record["meta"][k] for k in ("n_steps", "n_nodes", "n_edges")},
-                "option_0": tok.itos[record["options"][0]], "option_1": tok.itos[record["options"][1]],
-                "label": record["label"], "pred": int(pred[j]), "correct": int(pred[j] == label[j]),
+                "option_0": tok.itos[e.options[0]], "option_1": tok.itos[e.options[1]],
+                "label": e.label, "pred": int(pred[j]), "correct": int(pred[j] == label[j]),
                 "p_gold": float(p_gold[j]), "exact_match": int(em[j]), "forced_end": int(forced[j]),
-                "cot_tokens": len(chains[j]), "cot": tok.decode(chains[j]) if fmt == "cot" else "",
+                "cot_tokens": len(chains[j]), "parents_target": parents_target, "parents_neg": parents_neg,
+                "rule_correct": fewer_parents_rule(record["graph"]),
+                "cot": tok.decode(chains[j]) if fmt == "cot" else "",
             })
     model.train(was_training)
 
     n = len(rows)
+    rule_wrong = [r for r in rows if r["rule_correct"] == 0.0]
     metrics: dict[str, Any] = {
         "n": n,
         "acc": statistics.fmean(r["correct"] for r in rows),
+        "rule_acc": statistics.fmean(r["rule_correct"] for r in rows),
+        "n_rule_wrong": len(rule_wrong),
+        "acc_rule_wrong": statistics.fmean(r["correct"] for r in rule_wrong) if rule_wrong else None,
         "nll2": nll2 / n,
         "lm_loss": lm_nll / max(lm_tokens, 1),
         "exact_match": statistics.fmean(r["exact_match"] for r in rows),
@@ -294,6 +326,9 @@ def format_metrics(name: str, m: dict[str, Any]) -> str:
         hops = f" hops {m['hops']}" + (" (held out of training)" if m.get("held_out") else "")
     lines = [f"[{name}]{hops} n={m['n']}  acc={m['acc']:.4f}  exact_match={m['exact_match']:.4f}  "
              f"nll2={m['nll2']:.4f}  lm_loss={m['lm_loss']:.4f}"]
+    if "rule_acc" in m:                      # absent in records written before 2026-12-11
+        lines.append(f"  acc on rule-wrong problems: {fmt_acc(m['acc_rule_wrong'])} (n={m['n_rule_wrong']})   "
+                     f"fewer-parents rule: {m['rule_acc']:.4f}")
     if m.get("forced_end_rate") is not None:
         lines.append(f"  forced endings: {m['forced_end_rate']:.3f}   mean chain length: "
                      f"{m['mean_cot_tokens']:.1f} tokens")
@@ -304,6 +339,11 @@ def format_metrics(name: str, m: dict[str, Any]) -> str:
         parts = [f"{k}: {v['mean']:.3f}±{v['std']:.3f}" for k, v in m["shots"].items()]
         lines.append("  acc vs shots: " + "   ".join(parts))
     return "\n".join(lines)
+
+
+def fmt_acc(value: float | None) -> str:
+    """An accuracy with 4 decimals, or "n/a" when the subset is empty."""
+    return "n/a" if value is None else f"{value:.4f}"
 
 
 def strip_nan(value: Any) -> Any:

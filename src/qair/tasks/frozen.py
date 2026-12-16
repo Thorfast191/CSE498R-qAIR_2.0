@@ -5,6 +5,8 @@ generators are frozen and their hash recorded; no Q1 run happens before that. Th
 trainer calls `check` before it builds a model:
   - smoke runs (exp_id "smoke...") always run (CPU checks, never reported);
   - calibration seeds run only A5 (softmax_gpt matched to quantum_gpt);
+  - diagnostic runs (exp_id "diag...", `qair.tasks.diagnose`, 2026-12-17) run only A5, on
+    the diagnostic seeds; never reported as results;
   - every other run needs its task in `FROZEN`, and must use the frozen lr, knobs and
     layout on a suite with the frozen fingerprint.
 
@@ -16,6 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 CALIBRATION_SEEDS = (900, 901, 902)
+DIAGNOSTIC_SEEDS = (990, 991, 992)
 
 # task -> {"fingerprint": suite hash, "lr": float, "task_knobs": dict, "layout": str}
 FROZEN: dict[str, dict[str, Any]] = {}
@@ -34,6 +37,13 @@ def check(cfg: Any, fingerprint: str) -> None:
     """Raise `NotFrozenError` unless `cfg` may run now (see the module docstring)."""
     if cfg.exp_id.startswith("smoke"):
         return
+    if cfg.exp_id.startswith("diag"):
+        if not is_calibration_model(cfg) or cfg.seed not in DIAGNOSTIC_SEEDS:
+            raise NotFrozenError(f"diagnostic runs are A5 on seeds {DIAGNOSTIC_SEEDS} only "
+                                 f"(got {cfg.model.name}, seed {cfg.seed})")
+        return
+    if cfg.seed in DIAGNOSTIC_SEEDS:
+        raise NotFrozenError(f"seeds {DIAGNOSTIC_SEEDS} are diagnostic seeds (exp_id diag...)")
     task = cfg.data.name
     if cfg.seed in CALIBRATION_SEEDS:
         if not is_calibration_model(cfg):

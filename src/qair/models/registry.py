@@ -49,7 +49,7 @@ def reference_config(cfg: ModelConfig) -> ModelConfig:
                                n_heads=cfg.n_heads, n_layers=cfg.n_layers, max_len=cfg.max_len,
                                activation=cfg.activation, dropout=cfg.dropout,
                                tie_embeddings=cfg.tie_embeddings,   # used only with a softmax head
-                               input_slots=cfg.input_slots)
+                               input_slots=cfg.input_slots, slot_symbols=cfg.slot_symbols)
 
 
 def matched_mlp_hidden(cfg: ModelConfig, vocab_size: int) -> int:

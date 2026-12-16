@@ -181,3 +181,14 @@ def test_stage_b_settings_give_the_twelve_runs_by_default_and_scope_a_recalibrat
 def test_stage_b_settings_refuse_a_prosqa_run_group() -> None:
     with pytest.raises(ValueError, match="Stage_B_calibration_01"):
         calibration_args(run_group="Zhu_Run_01")
+
+
+def test_stage_b_diagnosis_cells_run_and_report_the_t1_diagnosis() -> None:
+    run, report = stage_b_cell(13), stage_b_cell(14)
+    assert re.search(r'^DIAG_ONLY = ""  #@param', run, re.M) and re.search(r"^DIAG_STEPS = 20000  #@param", run, re.M)
+    assert run.rstrip().endswith("!python -m qair.tasks.diagnose run {DIAG_ARGS}")
+    assert report.rstrip().endswith("!python -m qair.tasks.diagnose report {DIAG_ARGS}")
+    assert '"Stage_B_diag_01"' in stage_b_cell(1)
+    namespace: dict = {"RUN_GROUP": "Stage_B_diag_01"}
+    exec("\n".join(line for line in run.splitlines() if not line.lstrip().startswith("!")), namespace)  # noqa: S102
+    assert namespace["DIAG_ARGS"] == "--steps 20000"

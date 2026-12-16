@@ -28,7 +28,7 @@ from qair.train import Trainer
 from qair.utils.logging import CsvLogger, write_csv
 
 EVAL_FIELDS = ("step", "epoch", "split", "acc", "acc_dose", "lm_loss", "nll_k", "by_stratum", "best_acc",
-               "bad_evals", "eval_s")
+               "bad_evals", "eval_s", "train_acc", "train_lm_loss")
 
 
 class SynthTrainer(Trainer):
@@ -51,13 +51,27 @@ class SynthTrainer(Trainer):
         return evaluate_synth(self.model, dataset, self.device, batch_size=max(self.cfg.eval.batch_size, 256),
                               amp=self.amp)
 
+    def train_probe(self) -> SynthEval | None:
+        """With `eval.track_train` = n: the first n training problems (stored layout),
+        evaluated like valid, so memorisation shows next to the valid accuracy."""
+        n = self.cfg.eval.track_train
+        if not n:
+            return None
+        fixed = self.data.train_fixed
+        probe = SynthDataset(fixed.problems[:n], fixed.fmt, fixed.layout, fixed.query_position)
+        return self.run_eval(probe)
+
     def log_eval(self, eval_log: CsvLogger, m: dict[str, Any]) -> None:
+        probe = self.train_probe()
+        tm = probe.metrics if probe else {}
         eval_log.log(step=self.step, epoch=self.epoch, split=self.cfg.train.eval_split, acc=m["acc"],
                      acc_dose=m.get("acc_dose"), lm_loss=m["lm_loss"], nll_k=m["nll_k"],
                      by_stratum=" ".join(f"{s}:{a:.4f}" for s, a in m["by_stratum"].items()),
-                     best_acc=self.best["acc"], bad_evals=self.bad_evals, eval_s=m["eval_s"])
+                     best_acc=self.best["acc"], bad_evals=self.bad_evals, eval_s=m["eval_s"],
+                     train_acc=tm.get("acc"), train_lm_loss=tm.get("lm_loss"))
         t = self.cfg.train
-        self.say(f"step {self.step} (epoch {self.epoch}) | " + format_synth(t.eval_split, m)
+        train = f" | train acc {100 * tm['acc']:.1f}%, lm {tm['lm_loss']:.3f}" if tm else ""
+        self.say(f"step {self.step} (epoch {self.epoch}) | " + format_synth(t.eval_split, m) + train
                  + f" | best {100 * self.best['acc']:.1f}% @ step {self.best['step']}, "
                  f"{self.bad_evals}/{t.patience} | {m['eval_s']:.1f} s")
 
@@ -77,6 +91,9 @@ class SynthTrainer(Trainer):
         d, task = self.data, self.data.task
         return {"task": {"name": task.name, "version": task.version, "knobs": d.knobs,
                          "layout": self.cfg.data.layout, "format": self.cfg.data.format,
+                         "query_position": self.cfg.data.query_position,
+                         "slot_symbols": self.cfg.model.slot_symbols,
+                         "fresh_each_epoch": self.cfg.data.fresh_each_epoch,
                          "fingerprint": d.fingerprint, "removed": d.suite.removed}}
 
     def run_settings(self) -> dict[str, Any]:
@@ -84,15 +101,22 @@ class SynthTrainer(Trainer):
         for key in ("train_hops", "eval_hops", "reshuffle_each_epoch", "relabel_nodes"):
             settings.pop(key, None)
         t = self.cfg.train
-        settings.update(max_steps=t.max_steps, eval_every=t.eval_every, layout=self.cfg.data.layout,
-                        task_knobs=dict(self.cfg.data.task_knobs))
+        d = self.cfg.data
+        settings.update(max_steps=t.max_steps, eval_every=t.eval_every, layout=d.layout,
+                        task_knobs=dict(d.task_knobs), query_position=d.query_position,
+                        fresh_each_epoch=d.fresh_each_epoch, slot_symbols=self.cfg.model.slot_symbols)
         return settings
 
     def data_line(self) -> str:
         cfg, d = self.cfg, self.data
         sizes = ", ".join(f"{s} {len(ds)}" for s, ds in d.splits.items())
         knobs = f", knobs {d.knobs}" if d.knobs else ""
-        return (f"  task {d.task.name} v{d.task.version} ({cfg.data.format}, {cfg.data.layout} layout{knobs}, "
-                f"suite {d.fingerprint}): train N = {len(d.train)}"
+        extra = "".join(f", {text}" for flag, text in (
+            (cfg.data.query_position != "separate", f"query at the {cfg.data.query_position}"),
+            (cfg.data.format == "slots" and cfg.model.slot_symbols != "separate",
+             f"{cfg.model.slot_symbols} slot symbols")) if flag)
+        fresh = " (new problems every epoch)" if cfg.data.fresh_each_epoch else ""
+        return (f"  task {d.task.name} v{d.task.version} ({cfg.data.format}, {cfg.data.layout} layout{extra}{knobs}, "
+                f"suite {d.fingerprint}): train N = {len(d.train)}{fresh}"
                 f"{' (re-laid out every epoch)' if cfg.data.reshuffle_each_epoch else ''}, {sizes}; "
                 f"eval every {cfg.train.eval_every} steps on {cfg.train.eval_split}")

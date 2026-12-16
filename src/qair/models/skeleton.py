@@ -23,6 +23,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from qair.config import SLOT_SYMBOLS
+
 INIT_STD = 0.02
 IGNORE_INDEX = -100
 
@@ -85,24 +87,36 @@ class GPT(nn.Module):
         dropout: dropout on embeddings and residual branches (0 by default).
         activation: MLP activation, "gelu" or "gelu_tanh".
         input_slots: 1 for token ids of shape (B, T); 3 for items of shape (B, T, 3), each
-            (subject, relation, object), embedded as tok[s] + slot_emb[0][r] + slot_emb[1][o]
-            (separate tables, so (a r b) and (b r a) differ). A tied head shares `tok`.
+            (subject, relation, object), embedded as tok[s] + slot_emb[0][r] + (object), so
+            (a r b) and (b r a) differ. A tied head shares `tok`.
+        slot_symbols: how the object slot embeds a symbol (input_slots=3 only).
+            "separate": its own table, slot_emb[1][o]. A symbol then has unrelated vectors
+            as a subject (and in the tied head) and as an object.
+            "shared": the subject table, turned by a fixed random rotation, tok[o] @ R.T
+            (R orthogonal, a buffer: not trained, saved with the model). A symbol keeps one
+            vector in every role, and the role is the same linear map for every symbol.
     """
 
     def __init__(self, vocab_size: int, d_model: int, n_layers: int, max_len: int,
                  make_attention: Callable[[int], nn.Module], head: nn.Module,
                  mlp_hidden: int | None = None, dropout: float = 0.0, activation: str = "gelu",
-                 input_slots: int = 1) -> None:
+                 input_slots: int = 1, slot_symbols: str = "separate") -> None:
         super().__init__()
         if input_slots not in (1, 3):
             raise ValueError(f"input_slots must be 1 or 3, got {input_slots}")
+        if slot_symbols not in SLOT_SYMBOLS:
+            raise ValueError(f"slot_symbols must be one of {SLOT_SYMBOLS}, got {slot_symbols!r}")
         self.vocab_size, self.d_model, self.max_len = vocab_size, d_model, max_len
         self.input_slots = input_slots
+        self.shared_objects = input_slots == 3 and slot_symbols == "shared"
         self.tok = nn.Embedding(vocab_size, d_model)
-        self.slot_emb = nn.ModuleList(nn.Embedding(vocab_size, d_model) for _ in range(input_slots - 1))
+        n_tables = input_slots - 1 - int(self.shared_objects)
+        self.slot_emb = nn.ModuleList(nn.Embedding(vocab_size, d_model) for _ in range(n_tables))
         self.pos = nn.Embedding(max_len, d_model)
         for emb in (self.tok, *self.slot_emb, self.pos):
             nn.init.normal_(emb.weight, mean=0.0, std=INIT_STD)
+        if self.shared_objects:
+            self.register_buffer("object_rotation", nn.init.orthogonal_(torch.empty(d_model, d_model)))
         self.drop = nn.Dropout(dropout)
         hidden = mlp_hidden or 4 * d_model
         self.blocks = nn.ModuleList(
@@ -127,6 +141,8 @@ class GPT(nn.Module):
         x = self.tok(idx[..., 0] if self.input_slots == 3 else idx)
         for slot, emb in enumerate(self.slot_emb, start=1):
             x = x + emb(idx[..., slot])
+        if self.shared_objects:
+            x = x + self.tok(idx[..., 2]) @ self.object_rotation.T
         x = self.drop(x + self.pos(torch.arange(T, device=idx.device)))
         for block in self.blocks:
             x = block(x)

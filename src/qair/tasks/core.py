@@ -16,6 +16,13 @@ Two layouts (amendment A-5): "random" (above: the facts in their random order) a
 "blocked", the easier fallback for T3 calibration: the query right after the start, then
 the HAS facts, then the other facts, each block in its random order, then the candidates.
 
+Two query positions (`query_position`, a diagnostic of 2026-12-17): "separate" (above: the
+query before the candidates, the answer read at its own <ans> item) and "answer": no <ans>
+item, the query is the last item and the answer is read there, so finding the queried
+symbol's facts is one attention step from the answer position, not two composed ones:
+  slots   (·,<bos>,·)  facts...  (c1,<cand>,·) ... (cK,<cand>,·)  (q,<query>,·)
+  tokens  <bos> s r o | ... <cand> c1 ... cK <query> q
+
 Splits (`build_suite`): one training set of the largest size, whose prefixes are the
 smaller sets (nested: 2k inside 8k inside 32k), and valid, test and OOD sets, each from its
 own generator seed. Problems are generated round-robin over the task's strata (dose or
@@ -131,32 +138,38 @@ class Encoded:
 
 
 LAYOUTS = ("random", "blocked")
+QUERY_POSITIONS = ("separate", "answer")
 
 
-def encode(p: Problem, fmt: str, layout: str = "random") -> Encoded:
-    """Encode a problem in its stored order, in one of the two formats and layouts (see
-    the module docstring). The blocked layout keeps the stored order within each block."""
+def encode(p: Problem, fmt: str, layout: str = "random", query_position: str = "separate") -> Encoded:
+    """Encode a problem in its stored order, in one of the two formats, layouts and query
+    positions (see the module docstring). The blocked layout keeps the stored order within
+    each block; with query_position="answer" the query is always last."""
     if layout not in LAYOUTS:
         raise ValueError(f"unknown layout {layout!r}; expected one of {LAYOUTS}")
+    if query_position not in QUERY_POSITIONS:
+        raise ValueError(f"unknown query position {query_position!r}; expected one of {QUERY_POSITIONS}")
     cand_ids = [sym(c) for c in p.candidates]
     facts = list(p.facts)
     if layout == "blocked":
         facts = [f for f in facts if f[1] == "HAS"] + [f for f in facts if f[1] != "HAS"]
-    query_first = layout == "blocked"
+    at_answer = query_position == "answer"
+    query_first = layout == "blocked" and not at_answer
     if fmt == "slots":
         query = [(sym(p.query), QUERY, NONE)]
         items = [(NONE, BOS, NONE)] + (query if query_first else [])
         items += [(sym(s), rel(r), sym(o)) for s, r, o in facts]
-        items += [] if query_first else query
+        items += [] if query_first or at_answer else query
         items += [(c, CAND, NONE) for c in cand_ids]
-        items.append((NONE, ANS, NONE))
+        items += query if at_answer else [(NONE, ANS, NONE)]
         return Encoded(items, sym(p.answer), cand_ids)
     if fmt == "tokens":
         query = [QUERY, sym(p.query)]
         ids = [BOS] + (query if query_first else [])
         for s, r, o in facts:
             ids += [sym(s), rel(r), sym(o), SEP]
-        ids += ([] if query_first else query) + [CAND, *cand_ids, ANS]
+        ids += [] if query_first or at_answer else query
+        ids += [CAND, *cand_ids] + (query if at_answer else [ANS])
         return Encoded(ids, sym(p.answer), cand_ids)
     raise ValueError(f"unknown format {fmt!r}; expected one of {FORMATS}")
 
@@ -275,6 +288,29 @@ def build_suite(task: Task, *, n_train: int = 32_000, n_valid: int = 2_000, n_te
             out.append(p)
         splits[split], removed[split] = out, dropped
     return Suite(task.name, splits, removed)
+
+
+def fresh_train(task: Task, n: int, epoch: int, *, knobs: dict | None = None, strata: Sequence[int] | None = None,
+                exclude: frozenset | set = frozenset(), base_seed: int = 0) -> list[Problem]:
+    """`n` new training problems for one epoch (`data.fresh_each_epoch`, a diagnostic of
+    2026-12-17: unlimited data, so nothing can be memorised). They come from the training
+    generator's stream for that epoch, round-robin over the strata, deduplicated within the
+    epoch and against `exclude` (the exact keys of the evaluation splits). A pure function
+    of its arguments, so a resumed run sees the same problems."""
+    rng = random.Random(f"{split_seed(task, 'train', base_seed)}:fresh:{epoch}")
+    strata = tuple(strata) if strata else task.strata
+    out: list[Problem] = []
+    seen: set[tuple] = set()
+    while len(out) < n:
+        p = task.generate(rng, strata[len(out) % len(strata)], **(knobs or {}))
+        if task.solve(p) != p.answer:
+            raise AssertionError(f"{task.name}/fresh: the solver disagrees with the generator")
+        key = exact_key(p)
+        if key in seen or key in exclude:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out
 
 
 def fingerprint(suite: Suite) -> str:

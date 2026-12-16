@@ -84,6 +84,7 @@ def build_softmax_gpt(cfg: ModelConfig, vocab_size: int) -> GPT:
         dropout=cfg.dropout,
         activation=cfg.activation,
         input_slots=cfg.input_slots,
+        slot_symbols=cfg.slot_symbols,
     )
     if cfg.tie_embeddings:
         model.head.out.weight = model.tok.weight

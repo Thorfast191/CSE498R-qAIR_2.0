@@ -342,3 +342,120 @@ def test_kaggle_settings_give_the_twelve_calibration_runs() -> None:
     exec(settings, namespace)  # noqa: S102 - our own notebook cell
     parsed = calibrate.parser().parse_args(["plan", *shlex.split(namespace["SET"])])
     assert namespace["CALIBRATION_SET"] == [] and len(calibrate.plan(parsed.task, parsed.set)) == 12
+
+
+# ------------------------------------------------------------------------- T1 diagnosis (2026-12-17)
+def test_shared_slot_symbols_give_one_vector_per_symbol_in_every_role() -> None:
+    """model.slot_symbols=shared: the object slot is the subject table turned by a fixed
+    rotation (a buffer, not a parameter), so (a r b) and (b r a) still differ."""
+    from qair.tasks.core import SYMBOL_OFFSET, BOS, NONE, TOKEN_ID
+    cfg = load_config(STAGE_B / "A5_t1.yaml", ["model.slot_symbols=shared", "model.dropout=0"])
+    model = build_model(cfg.model, VOCAB_SIZE).eval()
+    R = model.object_rotation
+    assert len(model.slot_emb) == 1 and "object_rotation" not in dict(model.named_parameters())
+    assert torch.allclose(R @ R.T, torch.eye(R.shape[0]), atol=1e-5)
+    a, b, has = SYMBOL_OFFSET + 3, SYMBOL_OFFSET + 7, TOKEN_ID["HAS"]
+    emb = lambda s, r, o: model.tok.weight[s] + model.slot_emb[0].weight[r] + model.tok.weight[o] @ R.T  # noqa: E731
+    with torch.no_grad():
+        x = torch.tensor([[[NONE, BOS, NONE], [a, has, b]], [[NONE, BOS, NONE], [b, has, a]]])
+        h = model.drop(model.tok(x[..., 0]) + model.slot_emb[0](x[..., 1]) + model.tok(x[..., 2]) @ R.T)
+        assert torch.allclose(h[0, 1], emb(a, has, b)) and not torch.allclose(h[0, 1], h[1, 1], atol=1e-4)
+        model(x)                                              # the forward pass takes the same route
+    q1 = build_model(load_config(STAGE_B / "Q1_t1.yaml", ["model.slot_symbols=shared"]).model, VOCAB_SIZE)
+    assert abs(count_real_params(model) / count_real_params(q1) - 1) < 0.01
+    assert count_real_params(model) == count_real_params(build_model(
+        load_config(STAGE_B / "A5_t1.yaml").model, VOCAB_SIZE)) - 74 * 128 + 0   # no object table
+
+
+@pytest.mark.parametrize("fmt", ["slots", "tokens"])
+def test_query_at_the_answer_moves_the_query_last_and_drops_the_answer_item(fmt: str) -> None:
+    from qair.tasks.core import ANS, QUERY, sym
+    p = retrieval.generate(random.Random(3), 8)
+    sep, last = encode(p, fmt), encode(p, fmt, query_position="answer")
+    assert len(last.ids) == len(sep.ids) - 1 and last.target == sep.target
+    if fmt == "slots":
+        assert tuple(last.ids[-1]) == (sym(p.query), QUERY, core.NONE)
+        assert all(item[1] != ANS for item in last.ids)
+    else:
+        assert last.ids[-2:] == [QUERY, sym(p.query)] and ANS not in last.ids
+    batch = core.collate([last], fmt)
+    assert int(batch["answer_pos"][0]) == len(last.ids) - 1 and int(batch["labels"][0, -1]) == sep.target
+
+
+def test_fresh_epochs_are_new_problems_never_held_out_and_reproducible(small_suites) -> None:
+    cfg = load_config(STAGE_B / "A5_t1.yaml", ["data.train_subset=full", "data.fresh_each_epoch=true"])
+    data, again = tdata.build_synth_data(cfg), tdata.build_synth_data(cfg)
+    epoch0 = list(data.train.problems)
+    data.train.set_epoch(0, 1)
+    epoch1 = list(data.train.problems)
+    again.train.set_epoch(0, 1)
+    assert epoch1 == list(again.train.problems) and len(epoch1) == len(epoch0) == 96
+    held = {core.exact_key(p) for s in tdata.SPLIT_NAMES for p in data.suite.splits[s]}
+    assert not held & {core.exact_key(p) for p in epoch1}
+    assert len({core.exact_key(p) for p in epoch1} & {core.exact_key(p) for p in epoch0}) < 5
+    assert Counter(p.stratum for p in epoch1) == Counter(p.stratum for p in epoch0)
+    data.train.set_epoch(0, 0)
+    assert list(data.train.problems) == epoch0 and data.train_fixed.problems == epoch0
+
+
+def test_track_train_logs_train_accuracy_next_to_valid(small_suites, tmp_path) -> None:
+    cfg = tiny(tmp_path, "t1", "eval.track_train=16", "eval.final_splits=[valid]")
+    record = train(cfg, quiet=True)
+    rows = read_csv(resolve_paths(cfg.paths).results / cfg.run_name / "eval_log.csv")
+    assert len(rows) == 4 and all(r["train_acc"] != "" and r["train_lm_loss"] != "" for r in rows)
+    assert record["task"]["query_position"] == "separate" and record["task"]["fresh_each_epoch"] is False
+
+
+@pytest.mark.parametrize("override", ["data.fresh_each_epoch=true", "eval.track_train=10",
+                                      "data.query_position=answer"])
+def test_stage_b_diagnostic_settings_are_prosqa_errors(override: str) -> None:
+    with pytest.raises(ConfigError):
+        load_config(REPO / "configs" / "experiments" / "A5.yaml", [override])
+
+
+@pytest.mark.parametrize("override", ["model.slot_symbols=other", "data.query_position=first", "eval.track_train=-1"])
+def test_invalid_diagnostic_values_are_rejected(override: str) -> None:
+    with pytest.raises(ConfigError):
+        load_config(STAGE_B / "A5_t1.yaml", [override])
+    with pytest.raises(ConfigError):
+        load_config(STAGE_B / "A5_t1.yaml", ["data.format=tokens", "model.input_slots=1", "model.slot_symbols=shared"])
+
+
+def test_diagnostic_runs_are_a5_only_on_the_diagnostic_seeds() -> None:
+    from qair.tasks import diagnose
+    frozen.check(diagnose.run_config("slots_2k"), "abc")
+    for cfg in (load_config(STAGE_B / "Q1_t1.yaml", ["exp_id=diag_q1", "seed=990"]),
+                load_config(STAGE_B / "A5_t1.yaml", ["exp_id=diag_x", "seed=0"]),
+                load_config(STAGE_B / "A5_t1.yaml", ["seed=990"])):
+        with pytest.raises(frozen.NotFrozenError):
+            frozen.check(cfg, "abc")
+
+
+def test_each_diagnostic_condition_changes_only_what_it_names() -> None:
+    from qair.tasks import diagnose
+    base = diagnose.run_config("slots_2k")
+    assert frozen.is_calibration_model(base) and base.seed in frozen.DIAGNOSTIC_SEEDS
+    assert (base.data.train_subset, base.train.lr, base.train.patience, base.eval.track_train) == (2000, 1e-3, "off", 2000)
+    names = {diagnose.run_config(n).run_name for n in diagnose.CONDITIONS}
+    assert len(names) == len(diagnose.CONDITIONS)
+    expect = {"slots_32k": {"data.train_subset": "full"},
+              "slots_fresh": {"data.train_subset": "full", "data.fresh_each_epoch": True},
+              "tokens_2k": {"data.format": "tokens", "model.input_slots": 1},
+              "shared_qlast_32k": {"data.train_subset": "full", "model.slot_symbols": "shared",
+                                   "data.query_position": "answer"}}
+    flat = lambda c: {f"{s}.{k}": v for s in ("data", "model", "train") for k, v in vars(getattr(c, s)).items()}  # noqa: E731
+    for name, changed in expect.items():
+        a, b = flat(base), flat(diagnose.run_config(name))
+        assert {k for k in a if a[k] != b[k]} == set(changed), name
+        assert all(b[k] == v for k, v in changed.items())
+
+
+def test_diagnose_report_reads_the_runs(small_suites, tmp_path, monkeypatch) -> None:
+    from qair.tasks import diagnose
+    monkeypatch.setenv("QAIR_ROOT", str(tmp_path))
+    monkeypatch.setattr(diagnose, "TRACK_TRAIN", 16)
+    small = ["model.n_qubits=3", "model.n_layers=2", "train.batch_size=16", "train.eval_every=5",
+             "train.ckpt_every=5", "data.train_subset=64"]
+    assert diagnose.main(["run", "--only", "slots_2k", "--steps", "10", "--set", *small]) == 0
+    text = diagnose.report(["slots_2k", "qlast_32k"], 10, small)
+    assert "slots_2k          best" in text and "qlast_32k         not run" in text

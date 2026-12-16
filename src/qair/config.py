@@ -39,6 +39,8 @@ DATA_FORMATS = ("text", "symbolic")  # input encodings (applied in qair.data.dat
 SYNTH_TASKS = ("t1", "t3")
 SYNTH_FORMATS = ("slots", "tokens")  # one fact per position (D3), or the token robustness check
 SYNTH_LAYOUTS = ("random", "blocked")  # blocked: amendment A-5's easier T3 fallback
+SYNTH_QUERY_POSITIONS = ("separate", "answer")  # where the query sits (qair.tasks.core.encode)
+SLOT_SYMBOLS = ("separate", "shared")  # the object slot's symbol vectors (qair.models.skeleton.GPT)
 ACTIVATIONS = ("gelu", "gelu_tanh")  # MLP activation: exact GELU, or GPT-2's tanh approximation
 WEIGHT_DECAY_PARAMS = ("matrices", "all")
 THINK_STEPS = (0, 2, 4, 8)           # allowed K for latent think steps (CLAUDE.md §6)
@@ -78,8 +80,11 @@ HASH_OMIT_IF_DEFAULT: dict[str, Any] = {
     "model.early_collapse": False,
     "model.match_params_to": None,
     "model.input_slots": 1,
+    "model.slot_symbols": "separate",
     "data.task_knobs": {},
     "data.layout": "random",
+    "data.query_position": "separate",
+    "data.fresh_each_epoch": False,
     "train.max_steps": None,
 }
 # Model settings a model ignores. They are left out of its run name and config hash, so
@@ -152,6 +157,12 @@ class DataConfig:
     # strata (T1's knob P). The layout: "random", or "blocked" (amendment A-5).
     task_knobs: dict[str, Any] = field(default_factory=dict)
     layout: str = "random"
+    # Stage B: "separate" (pre-registered: the query before the candidates, the answer read at
+    # an <ans> item) or "answer" (the query last, the answer read at the query; 2026-12-17).
+    query_position: str = "separate"
+    # Stage B diagnostic (2026-12-17): new training problems every epoch (N = train_subset per
+    # epoch, none equal to an evaluation problem), so nothing can be memorised.
+    fresh_each_epoch: bool = False
 
 
 @dataclass
@@ -173,6 +184,8 @@ class ModelConfig:
     activation: str = "gelu"       # MLP activation: "gelu" (exact) or "gelu_tanh" (GPT-2's)
     input_slots: int = 1           # 1: token ids; 3: one (subject, relation, object) item per position
                                    # (Stage B synthetic tasks, decision D3)
+    slot_symbols: str = "separate" # input_slots=3: the object slot's own table (separate), or the
+                                   # subject table through a fixed random rotation (shared)
     circuit_layers: int = 4        # circuit gates only (Phase 3)
     think_steps: int = 0           # latent think steps K (Phase 3b); 0 for the baselines
     # Interference attention (quantum_gpt; CLAUDE.md section 6). The defaults are the main
@@ -250,6 +263,10 @@ class EvalConfig:
     # Stage B only: the splits evaluated once with best.pt at the end of a run. Calibration
     # runs use [valid], so the test sets are never looked at before the main runs.
     final_splits: list[str] = field(default_factory=lambda: ["valid", "test", "ood"])
+    # Stage B only: at every in-training evaluation, also evaluate this many training problems
+    # (the first ones, in their stored layout) and log their accuracy next to valid's, so
+    # memorisation shows directly. 0 = off.
+    track_train: int = 0
 
 
 @dataclass
@@ -488,8 +505,12 @@ def validate(cfg: Config) -> None:
         errors.append(f"data.format must be one of {DATA_FORMATS}, got {d.format!r}")
     elif d.format != "symbolic" and (d.reshuffle_each_epoch or d.relabel_nodes):
         errors.append("data.reshuffle_each_epoch and data.relabel_nodes need data.format=symbolic")
-    if d.name not in SYNTH_TASKS and (d.task_knobs or d.layout != "random"):
-        errors.append("data.task_knobs and data.layout are for the Stage B tasks (data.name t1 or t3)")
+    if d.name not in SYNTH_TASKS and (d.task_knobs or d.layout != "random" or d.query_position != "separate"
+                                      or d.fresh_each_epoch or cfg.eval.track_train):
+        errors.append("data.task_knobs, data.layout, data.query_position, data.fresh_each_epoch and "
+                      "eval.track_train are for the Stage B tasks (data.name t1 or t3)")
+    if not isinstance(cfg.eval.track_train, int) or cfg.eval.track_train < 0:
+        errors.append(f"eval.track_train must be an integer >= 0, got {cfg.eval.track_train!r}")
     if m.activation not in ACTIVATIONS:
         errors.append(f"model.activation must be one of {ACTIVATIONS}, got {m.activation!r}")
     if not 0 <= m.dropout < 1:
@@ -542,6 +563,8 @@ def _synthetic_errors(cfg: Config) -> list[str]:
         errors.append("data.format=slots needs model.input_slots=3, and data.format=tokens model.input_slots=1")
     if d.layout not in SYNTH_LAYOUTS:
         errors.append(f"data.layout must be one of {SYNTH_LAYOUTS}, got {d.layout!r}")
+    if d.query_position not in SYNTH_QUERY_POSITIONS:
+        errors.append(f"data.query_position must be one of {SYNTH_QUERY_POSITIONS}, got {d.query_position!r}")
     if d.relabel_nodes or d.fmt != "no_cot" or d.train_hops != "all" or d.eval_hops != "all":
         errors.append("data.relabel_nodes, data.fmt, data.train_hops and data.eval_hops are ProsQA "
                       "settings: keep their defaults for the Stage B tasks")
@@ -568,6 +591,10 @@ def _interference_errors(m: ModelConfig) -> list[str]:
             errors.append("model.mixing=incoherent needs model.readout=pauli and no early collapse")
     if m.input_slots not in (1, 3):
         errors.append(f"model.input_slots must be 1 or 3, got {m.input_slots!r}")
+    if m.slot_symbols not in SLOT_SYMBOLS:
+        errors.append(f"model.slot_symbols must be one of {SLOT_SYMBOLS}, got {m.slot_symbols!r}")
+    elif m.slot_symbols != "separate" and m.input_slots != 3:
+        errors.append("model.slot_symbols=shared needs model.input_slots=3")
     if m.match_params_to is not None:
         if m.match_params_to not in MATCH_TARGETS:
             errors.append(f"model.match_params_to must be one of {MATCH_TARGETS} or null, got {m.match_params_to!r}")

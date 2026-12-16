@@ -1,0 +1,7 @@
+# A5 on T3 (elimination v2, the main task): the softmax GPT with its MLP width matched to Q1-circuit's real DOF at
+# this shape (within 1%, computed when the model is built). Also the calibration model.
+#   python -m qair.train configs/experiments/stage_b/A5_t3.yaml seed=0 data.train_subset=8000
+_base_: [../../base.yaml, ../../data/t3.yaml, ../../model/softmax_gpt.yaml, ../../recipes/stage_b.yaml]
+exp_id: A5_t3
+model:
+  match_params_to: quantum_gpt

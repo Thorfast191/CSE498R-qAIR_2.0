@@ -1,0 +1,6 @@
+# A8 on T3 (elimination v2, the main task): Q1-circuit reading out the classical mixture of the values (no
+# interference terms); exactly Q1's parameters.
+_base_: Q1_t3.yaml
+exp_id: A8_t3
+model:
+  mixing: incoherent

@@ -25,9 +25,8 @@ from typing import Any
 import torch
 
 from qair.config import load_config
-from qair.eval import evaluate
 from qair.paths import Paths, resolve_paths
-from qair.train import Trainer, epoch_batches
+from qair.train import Trainer, epoch_batches, make_trainer
 from qair.utils.ckpt import env_info, git_info
 from qair.utils.logging import append_jsonl
 from qair.utils.params import count_real_params
@@ -59,7 +58,7 @@ def time_steps(trainer: Trainer, steps: int, warmup: int) -> list[float]:
 def bench_one(config: Path, overrides: list[str], steps: int, warmup: int, paths: Paths | None = None) -> dict[str, Any]:
     """Benchmark one experiment; return its record (also the line appended to bench.jsonl)."""
     cfg = load_config(config, overrides)
-    trainer = Trainer(cfg, paths, quiet=True)
+    trainer = make_trainer(cfg, paths, quiet=True)
     device = trainer.device
     micro = trainer.micro
     while True:
@@ -77,14 +76,17 @@ def bench_one(config: Path, overrides: list[str], steps: int, warmup: int, paths
             micro = max(1, micro // 2)
     sync(device)
     t0 = time.perf_counter()
-    metrics = evaluate(trainer.model, trainer.eval_ds, device, batch_size=cfg.eval.batch_size,   # no best.pt
-                       max_cot_tokens=cfg.eval.max_cot_tokens, max_len=cfg.model.max_len, amp=trainer.amp).metrics
+    metrics = trainer.run_eval(trainer.eval_ds).metrics                    # no best.pt
     sync(device)
     eval_s = time.perf_counter() - t0
     step_s = sorted(times)[len(times) // 2]                       # median: robust to stragglers
     train_epoch_s = step_s * trainer.steps_per_epoch
     epoch_s = train_epoch_s + eval_s
     hours = epoch_s * cfg.train.max_epochs / 3600
+    t = cfg.train
+    if t.max_steps is not None:       # Stage B: a step budget, evaluated every eval_every steps
+        n_evals = trainer.total_steps // t.eval_every if t.eval_every else trainer.budget_epochs()
+        hours = (step_s * trainer.total_steps + eval_s * n_evals) / 3600
     return {
         "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "exp_id": cfg.exp_id, "run_name": cfg.run_name, "model": cfg.model.name,
@@ -92,7 +94,8 @@ def bench_one(config: Path, overrides: list[str], steps: int, warmup: int, paths
         "batch_size": cfg.train.batch_size, "micro_batch_size": micro, "amp": trainer.amp,
         "steps_timed": len(times), "step_s_median": step_s, "step_s_mean": sum(times) / len(times),
         "steps_per_epoch": trainer.steps_per_epoch, "train_epoch_s": train_epoch_s, "eval_s": eval_s,
-        "epoch_s": epoch_s, "max_epochs": cfg.train.max_epochs, "projected_hours": hours,
+        "epoch_s": epoch_s, "max_epochs": cfg.train.max_epochs, "max_steps": cfg.train.max_steps,
+        "total_steps": trainer.total_steps, "projected_hours": hours,
         "peak_mem_gb": torch.cuda.max_memory_allocated(device) / 2 ** 30 if device.type == "cuda" else None,
         "finite": math.isfinite(metrics["lm_loss"]),
         "env": env_info(), "git": git_info(),
@@ -101,6 +104,11 @@ def bench_one(config: Path, overrides: list[str], steps: int, warmup: int, paths
 
 def summary(r: dict[str, Any]) -> str:
     mem = f", peak {r['peak_mem_gb']:.1f} GB" if r["peak_mem_gb"] is not None else ""
+    if r.get("max_steps") is not None:
+        return (f"{r['exp_id']:14s} {r['params_real']:>12,} params | step {r['step_s_median'] * 1000:.1f} ms, "
+                f"eval {r['eval_s']:.1f} s -> at most {r['projected_hours'] * 60:.0f} min for "
+                f"{r['total_steps']} steps (less with early stopping) | micro-batch "
+                f"{r['micro_batch_size']}/{r['batch_size']}{mem}, amp={r['amp']}")
     return (f"{r['exp_id']:14s} {r['params_real']:>12,} params | step {r['step_s_median']:.3f}s x "
             f"{r['steps_per_epoch']} + eval {r['eval_s']:.1f}s = {r['epoch_s']:.1f}s/epoch -> "
             f"{r['projected_hours']:.2f} h for {r['max_epochs']} epochs | micro-batch "

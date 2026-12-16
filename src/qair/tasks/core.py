@@ -12,6 +12,10 @@ Two encodings of the same problem (the answer symbol is the target at the last p
            (·,<bos>,·)  facts...  (q,<query>,·)  (c1,<cand>,·) ... (cK,<cand>,·)  (·,<ans>,·)
   tokens (the robustness check): <bos> s r o | s r o | ... <query> q <cand> c1 ... cK <ans>
 
+Two layouts (amendment A-5): "random" (above: the facts in their random order) and
+"blocked", the easier fallback for T3 calibration: the query right after the start, then
+the HAS facts, then the other facts, each block in its random order, then the candidates.
+
 Splits (`build_suite`): one training set of the largest size, whose prefixes are the
 smaller sets (nested: 2k inside 8k inside 32k), and valid, test and OOD sets, each from its
 own generator seed. Problems are generated round-robin over the task's strata (dose or
@@ -20,6 +24,7 @@ same facts, query and candidates, in any order); see `exact_key` for why not by 
 """
 from __future__ import annotations
 
+import hashlib
 import random
 import zlib
 from dataclasses import dataclass, field, replace
@@ -125,21 +130,33 @@ class Encoded:
     candidate_ids: list[int]
 
 
-def encode(p: Problem, fmt: str) -> Encoded:
-    """Encode a problem in its stored order (see the module docstring for the layouts)."""
+LAYOUTS = ("random", "blocked")
+
+
+def encode(p: Problem, fmt: str, layout: str = "random") -> Encoded:
+    """Encode a problem in its stored order, in one of the two formats and layouts (see
+    the module docstring). The blocked layout keeps the stored order within each block."""
+    if layout not in LAYOUTS:
+        raise ValueError(f"unknown layout {layout!r}; expected one of {LAYOUTS}")
     cand_ids = [sym(c) for c in p.candidates]
+    facts = list(p.facts)
+    if layout == "blocked":
+        facts = [f for f in facts if f[1] == "HAS"] + [f for f in facts if f[1] != "HAS"]
+    query_first = layout == "blocked"
     if fmt == "slots":
-        items = [(NONE, BOS, NONE)]
-        items += [(sym(s), rel(r), sym(o)) for s, r, o in p.facts]
-        items.append((sym(p.query), QUERY, NONE))
+        query = [(sym(p.query), QUERY, NONE)]
+        items = [(NONE, BOS, NONE)] + (query if query_first else [])
+        items += [(sym(s), rel(r), sym(o)) for s, r, o in facts]
+        items += [] if query_first else query
         items += [(c, CAND, NONE) for c in cand_ids]
         items.append((NONE, ANS, NONE))
         return Encoded(items, sym(p.answer), cand_ids)
     if fmt == "tokens":
-        ids = [BOS]
-        for s, r, o in p.facts:
+        query = [QUERY, sym(p.query)]
+        ids = [BOS] + (query if query_first else [])
+        for s, r, o in facts:
             ids += [sym(s), rel(r), sym(o), SEP]
-        ids += [QUERY, sym(p.query), CAND, *cand_ids, ANS]
+        ids += ([] if query_first else query) + [CAND, *cand_ids, ANS]
         return Encoded(ids, sym(p.answer), cand_ids)
     raise ValueError(f"unknown format {fmt!r}; expected one of {FORMATS}")
 
@@ -148,7 +165,7 @@ def collate(encoded: Sequence[Encoded], fmt: str) -> dict[str, torch.Tensor]:
     """Right-padded batch: `input_ids` (B, T) or (B, T, 3), `labels` (B, T) with the answer
     at each sequence's last real position and -100 elsewhere, `options` (B, K) candidate
     token ids, `answer_pos` (B,) the last real position, `gold` (B,) the answer's index
-    among the options."""
+    among the options, `lengths` (B,) the number of real positions."""
     T = max(len(e.ids) for e in encoded)
     B = len(encoded)
     shape = (B, T, 3) if fmt == "slots" else (B, T)
@@ -165,7 +182,8 @@ def collate(encoded: Sequence[Encoded], fmt: str) -> dict[str, torch.Tensor]:
         pos[i] = n - 1
     options = torch.tensor([e.candidate_ids for e in encoded], dtype=torch.long)
     gold = torch.tensor([e.candidate_ids.index(e.target) for e in encoded], dtype=torch.long)
-    return {"input_ids": ids, "labels": labels, "options": options, "answer_pos": pos, "gold": gold}
+    return {"input_ids": ids, "labels": labels, "options": options, "answer_pos": pos, "gold": gold,
+            "lengths": pos + 1}
 
 
 # --------------------------------------------------------------------------------------
@@ -223,19 +241,21 @@ class Suite:
 
 def build_suite(task: Task, *, n_train: int = 32_000, n_valid: int = 2_000, n_test: int | None = None,
                 n_ood: int = 2_000, knobs: dict | None = None, ood_knobs: dict | None = None,
-                base_seed: int = 0) -> Suite:
+                base_seed: int = 0, strata: Sequence[int] | None = None) -> Suite:
     """Generate and deduplicate every split of a task.
 
     The test size defaults to the task's `N_TEST`, and the OOD split uses the task's
-    `OOD_KNOBS` on top of `knobs`. Duplicates (by `exact_key`) are dropped within each split
+    `OOD_KNOBS` on top of `knobs`. `strata` replaces the task's in-distribution strata
+    (T1's calibration knob P); the OOD strata stay the task's. Duplicates (by `exact_key`) are dropped within each split
     and from every split against all splits before it (train, valid, test, ood), then the
     split is topped up from the same generator stream, so the sizes are exact.
     """
     n_test = n_test if n_test is not None else task.N_TEST
     knobs = knobs or {}
     ood_knobs = {**knobs, **task.OOD_KNOBS, **(ood_knobs or {})}
-    plan = {"train": (n_train, task.strata, knobs), "valid": (n_valid, task.strata, knobs),
-            "test": (n_test, task.strata, knobs), "ood": (n_ood, task.ood_strata, ood_knobs)}
+    strata = tuple(strata) if strata else task.strata
+    plan = {"train": (n_train, strata, knobs), "valid": (n_valid, strata, knobs),
+            "test": (n_test, strata, knobs), "ood": (n_ood, task.ood_strata, ood_knobs)}
     seen: set[tuple] = set()
     splits, removed = {}, {}
     for split, (n, strata, kn) in plan.items():
@@ -255,6 +275,16 @@ def build_suite(task: Task, *, n_train: int = 32_000, n_valid: int = 2_000, n_te
             out.append(p)
         splits[split], removed[split] = out, dropped
     return Suite(task.name, splits, removed)
+
+
+def fingerprint(suite: Suite) -> str:
+    """SHA-1 (first 12 hex digits) of every problem of every split, in order: the hash that
+    is recorded when the generators are frozen, and logged with every run."""
+    digest = hashlib.sha1()
+    for split in SPLITS:
+        for p in suite.splits[split]:
+            digest.update(repr((p.facts, p.query, p.candidates, p.answer, p.stratum)).encode())
+    return digest.hexdigest()[:12]
 
 
 def by_stratum(problems: Iterable[Problem]) -> dict[int, list[Problem]]:

@@ -1,0 +1,21 @@
+# CPU smoke run on T3: a tiny A5-shaped softmax GPT on 200 training problems, evaluated on
+# the same 200 in their fixed layout. Not an experiment; never reported.
+#   python -m qair.train configs/experiments/stage_b/smoke_t3.yaml
+_base_: A5_t3.yaml
+exp_id: smoke_t3
+data:
+  train_subset: 200
+  reshuffle_each_epoch: false
+model:
+  n_qubits: 4
+  n_layers: 2
+  dropout: 0.0
+train:
+  lr: 3.0e-3
+  max_steps: 600
+  eval_every: 100
+  ckpt_every: 100
+  patience: "off"
+  eval_split: train
+eval:
+  final_splits: [valid]

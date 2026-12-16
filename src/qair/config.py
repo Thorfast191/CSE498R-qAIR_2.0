@@ -34,6 +34,11 @@ BASE_KEY = "_base_"
 T = TypeVar("T")
 FORMATS = ("no_cot", "cot")          # target formats (applied in qair.data.dataset)
 DATA_FORMATS = ("text", "symbolic")  # input encodings (applied in qair.data.dataset)
+# Stage B synthetic tasks (qair.tasks; CLAUDE.md section 7). Kept equal to qair.tasks by a test
+# (not imported here: qair.tasks imports the model code).
+SYNTH_TASKS = ("t1", "t3")
+SYNTH_FORMATS = ("slots", "tokens")  # one fact per position (D3), or the token robustness check
+SYNTH_LAYOUTS = ("random", "blocked")  # blocked: amendment A-5's easier T3 fallback
 ACTIVATIONS = ("gelu", "gelu_tanh")  # MLP activation: exact GELU, or GPT-2's tanh approximation
 WEIGHT_DECAY_PARAMS = ("matrices", "all")
 THINK_STEPS = (0, 2, 4, 8)           # allowed K for latent think steps (CLAUDE.md §6)
@@ -73,6 +78,9 @@ HASH_OMIT_IF_DEFAULT: dict[str, Any] = {
     "model.early_collapse": False,
     "model.match_params_to": None,
     "model.input_slots": 1,
+    "data.task_knobs": {},
+    "data.layout": "random",
+    "train.max_steps": None,
 }
 # Model settings a model ignores. They are left out of its run name and config hash, so
 # changing them never starts a new run folder (CLAUDE.md §7). n_qubits is used by every
@@ -139,6 +147,11 @@ class DataConfig:
     # Symbolic only. Give the nodes random ids instead of their ProsQA index (which follows
     # the graph's order and leaks the answer: "larger id" scores about 58%).
     relabel_nodes: bool = False
+    # Stage B synthetic tasks only (data.name t1 / t3). Generator knobs passed to the task's
+    # `generate` (e.g. {n_extra: 6} for T3); the key "strata" replaces the in-distribution
+    # strata (T1's knob P). The layout: "random", or "blocked" (amendment A-5).
+    task_knobs: dict[str, Any] = field(default_factory=dict)
+    layout: str = "random"
 
 
 @dataclass
@@ -205,6 +218,7 @@ class TrainConfig:
     micro_batch_size: int | None = None  # None = batch_size; smaller -> gradient accumulation
     grad_clip: float | None = 1.0    # max gradient norm; null = no clipping (norm still logged)
     max_epochs: int = 50
+    max_steps: int | None = None     # also stop (completed) at this many optimizer steps (Stage B: 20k)
     # Evaluations without improvement, or "off". YAML 1.1 reads a bare `off` as false, so
     # false is accepted too and normalised to "off" (`__post_init__`).
     patience: int | str | bool = 10
@@ -233,6 +247,9 @@ class EvalConfig:
     max_answer_tokens: int = 16  # greedy exact-match generation budget
     shots: list[int] = field(default_factory=lambda: [1, 10, 100, 1000])
     shot_repeats: int = 5
+    # Stage B only: the splits evaluated once with best.pt at the end of a run. Calibration
+    # runs use [valid], so the test sets are never looked at before the main runs.
+    final_splits: list[str] = field(default_factory=lambda: ["valid", "test", "ood"])
 
 
 @dataclass
@@ -260,7 +277,8 @@ class Config:
             model_part += f"c{m.circuit_layers}"
         if "think_steps" not in unused:
             model_part += f"k{m.think_steps}"
-        settings = f"{model_part}_n{self.data.train_subset}_e{t.max_epochs}p{t.patience}"
+        budget = f"st{t.max_steps}" if t.max_steps is not None else f"e{t.max_epochs}"
+        settings = f"{model_part}_n{self.data.train_subset}_{budget}p{t.patience}"
         return f"{self.exp_id}_{settings}_{config_hash(self)[:6]}_s{self.seed}"
 
 
@@ -464,10 +482,14 @@ def validate(cfg: Config) -> None:
             hops[key] = parse_hops(getattr(d, key))
         except ValueError as err:
             errors.append(f"data.{key}: {err}")
-    if d.format not in DATA_FORMATS:
+    if d.name in SYNTH_TASKS:
+        errors += _synthetic_errors(cfg)
+    elif d.format not in DATA_FORMATS:
         errors.append(f"data.format must be one of {DATA_FORMATS}, got {d.format!r}")
     elif d.format != "symbolic" and (d.reshuffle_each_epoch or d.relabel_nodes):
         errors.append("data.reshuffle_each_epoch and data.relabel_nodes need data.format=symbolic")
+    if d.name not in SYNTH_TASKS and (d.task_knobs or d.layout != "random"):
+        errors.append("data.task_knobs and data.layout are for the Stage B tasks (data.name t1 or t3)")
     if m.activation not in ACTIVATIONS:
         errors.append(f"model.activation must be one of {ACTIVATIONS}, got {m.activation!r}")
     if not 0 <= m.dropout < 1:
@@ -482,6 +504,8 @@ def validate(cfg: Config) -> None:
                       "so there is no in-distribution validation set for model selection")
     if t.max_epochs < 1:
         errors.append(f"train.max_epochs must be >= 1, got {t.max_epochs}")
+    if t.max_steps is not None and t.max_steps < 1:
+        errors.append(f"train.max_steps must be >= 1 or null, got {t.max_steps}")
     if t.patience is True or (isinstance(t.patience, str) and t.patience != "off"):
         errors.append(f"train.patience must be 'off' or a positive integer, got {t.patience!r}")
     elif isinstance(t.patience, int) and not isinstance(t.patience, bool) and t.patience < 1:
@@ -500,10 +524,32 @@ def validate(cfg: Config) -> None:
         errors.append(f"train.min_lr_ratio must be in [0, 1], got {t.min_lr_ratio}")
     if cfg.eval.split not in ("train", "valid", "test"):
         errors.append(f"eval.split must be train, valid or test, got {cfg.eval.split!r}")
+    if not cfg.eval.final_splits or not set(cfg.eval.final_splits) <= {"valid", "test", "ood"}:
+        errors.append(f"eval.final_splits must be a non-empty subset of valid, test, ood, got {cfg.eval.final_splits}")
     if any(k < 1 for k in cfg.eval.shots) or cfg.eval.shot_repeats < 1:
         errors.append("eval.shots and eval.shot_repeats must be >= 1")
     if errors:
         raise ConfigError("invalid settings:\n  - " + "\n  - ".join(errors))
+
+
+def _synthetic_errors(cfg: Config) -> list[str]:
+    """Checks for the Stage B synthetic tasks (data.name t1 / t3)."""
+    d, m = cfg.data, cfg.model
+    errors = []
+    if d.format not in SYNTH_FORMATS:
+        errors.append(f"data.format must be one of {SYNTH_FORMATS} for data.name={d.name}, got {d.format!r}")
+    elif (d.format == "slots") != (m.input_slots == 3):
+        errors.append("data.format=slots needs model.input_slots=3, and data.format=tokens model.input_slots=1")
+    if d.layout not in SYNTH_LAYOUTS:
+        errors.append(f"data.layout must be one of {SYNTH_LAYOUTS}, got {d.layout!r}")
+    if d.relabel_nodes or d.fmt != "no_cot" or d.train_hops != "all" or d.eval_hops != "all":
+        errors.append("data.relabel_nodes, data.fmt, data.train_hops and data.eval_hops are ProsQA "
+                      "settings: keep their defaults for the Stage B tasks")
+    strata = d.task_knobs.get("strata")
+    if strata is not None and (not isinstance(strata, list) or not strata
+                               or not all(isinstance(x, int) and x >= 0 for x in strata)):
+        errors.append(f"data.task_knobs.strata must be a non-empty list of integers, got {strata!r}")
+    return errors
 
 
 def _interference_errors(m: ModelConfig) -> list[str]:

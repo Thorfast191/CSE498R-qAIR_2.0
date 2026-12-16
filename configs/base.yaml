@@ -20,6 +20,8 @@ data:
   format: text          # input encoding: text (sentences) | symbolic (Zhu et al. graph encoding)
   reshuffle_each_epoch: false  # symbolic only: new edge/candidate order and CoT path every epoch
   relabel_nodes: false  # symbolic only: random node ids instead of the ProsQA index
+  task_knobs: {}        # Stage B (name t1 / t3) only: generator knobs; "strata" replaces the strata
+  layout: random        # Stage B only: random | blocked (amendment A-5)
 
 model:
   name: softmax_gpt
@@ -31,6 +33,7 @@ model:
   dropout: 0.0
   tie_embeddings: false # output head shares the input embedding matrix (no bias)
   activation: gelu      # gelu (exact) | gelu_tanh (GPT-2's approximation)
+  input_slots: 1        # 1: token ids | 3: one (subject, relation, object) item per position (Stage B)
   circuit_layers: 4     # 1..8, circuit gates only (Phase 3)
   think_steps: 0        # 0 | 2 | 4 | 8 (Phase 3); must be 0 for softmax_gpt
   # Interference attention (quantum_gpt, CLAUDE.md section 6); defaults = Q1-circuit.
@@ -60,6 +63,7 @@ train:
   micro_batch_size: null
   grad_clip: 1.0
   max_epochs: 50
+  max_steps: null       # also stop at this many optimizer steps (Stage B: 20000)
   patience: 10          # evaluations, or "off"
   eval_every: null      # null = end of every epoch
   ckpt_every: null      # null = end of every epoch
@@ -78,3 +82,4 @@ eval:
   max_answer_tokens: 16
   shots: [1, 10, 100, 1000]
   shot_repeats: 5
+  final_splits: [valid, test, ood]  # Stage B only: splits evaluated with best.pt at the end

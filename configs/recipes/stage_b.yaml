@@ -1,0 +1,35 @@
+# Stage B recipe (pre-registered 2026-12-16, CLAUDE.md section 7), the same for every model
+# and task. Include it last in an experiment's _base_ list.
+#
+# lr: chosen per task from {3e-4, 1e-3} on A5's calibration runs (seeds 900-902, amendment
+# A-5). Until the task is frozen (qair.tasks.frozen), the trainer refuses every run except
+# calibration seeds and smoke runs, and calibration runs set train.lr explicitly.
+model:
+  n_qubits: 5           # 4 heads x 32 = d_model 128
+  n_heads: 4
+  n_layers: 4
+  max_len: 320          # the longest input: the token format with 18 extra T3 facts at K = 10 (319)
+  dropout: 0.1
+  tie_embeddings: true  # tied to E_s, the subject-slot table
+  activation: gelu_tanh
+  input_slots: 3        # one fact per position (decision D3); the token check sets 1
+data:
+  format: slots         # the token check: data.format=tokens model.input_slots=1
+  layout: random
+  reshuffle_each_epoch: true   # new fact and candidate order every epoch, f(seed, epoch, example)
+  train_subset: 8000    # N in {2000, 8000, full = 32000}
+train:
+  lr: 1.0e-3            # placeholder until calibration (see above)
+  lr_schedule: constant
+  warmup_steps: 0
+  betas: [0.9, 0.999]
+  weight_decay: 0.01
+  weight_decay_params: all
+  grad_clip: null
+  batch_size: 64
+  max_epochs: 100000    # not binding: the budget is max_steps
+  max_steps: 20000
+  eval_every: 500
+  ckpt_every: 500
+  patience: 10          # evaluations
+  eval_split: valid

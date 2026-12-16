@@ -40,8 +40,8 @@ from typing import Any, Iterator
 import torch
 from torch import nn
 
-from qair.config import (Config, ModelConfig, attention_summary, cli_config, config_hash, config_to_dict,
-                         parse_hops, save_config, unused_model_settings)
+from qair.config import (SYNTH_TASKS, Config, ModelConfig, attention_summary, cli_config, config_hash,
+                         config_to_dict, parse_hops, save_config, unused_model_settings)
 from qair.data.dataset import (IGNORE_INDEX, ProsQADataset, collate, filter_hops, hops_label, tokenizer_for,
                                split_by_hops, stratified_subset)
 from qair.data.preprocess import load_or_build
@@ -210,17 +210,19 @@ class Trainer:
         self.micro = t.micro_batch_size or t.batch_size
 
         set_seed(cfg.seed)
-        self.data = build_datasets(cfg, self.paths)
-        self.model = build_model(cfg.model, len(self.data.tokenizer.itos)).to(self.device)
+        self.data = self.build_data()
+        self.model = build_model(cfg.model, self.vocab_size()).to(self.device)
         self.optimizer = torch.optim.AdamW(param_groups(self.model, t.weight_decay, t.weight_decay_params), lr=t.lr,
                                            betas=tuple(t.betas))
         self.scaler = torch.amp.GradScaler(self.device.type, enabled=self.amp)
         self.eval_ds = self.data.by_name(t.eval_split)
         self.mlp_hidden = mlp_width(self.model)
         diag_items = [self.eval_ds[i] for i in range(min(DIAG_BATCH, len(self.eval_ds)))]
-        self.diag_ids = collate(diag_items, self.data.tokenizer.pad_id)["input_ids"].to(self.device)
+        self.diag_ids = self.collate_items(self.eval_ds, diag_items)["input_ids"].to(self.device)
         self.steps_per_epoch = math.ceil(len(self.data.train) / t.batch_size)
         self.total_steps = t.max_epochs * self.steps_per_epoch
+        if t.max_steps is not None:
+            self.total_steps = min(self.total_steps, t.max_steps)
 
         # Progress state (everything here goes into last.pt).
         self.step = self.epoch = self.batch_in_epoch = 0
@@ -239,6 +241,34 @@ class Trainer:
     def autocast(self):
         return (torch.autocast(device_type="cuda", dtype=torch.float16) if self.amp
                 else contextlib.nullcontext())
+
+    # ---- data and evaluation hooks (ProsQA here; the Stage B trainer, qair.tasks.trainer,
+    # overrides them) -------------------------------------------------------------------
+    eval_fields: tuple[str, ...] = EVAL_FIELDS
+
+    def build_data(self) -> Any:
+        return build_datasets(self.cfg, self.paths)
+
+    def vocab_size(self) -> int:
+        return len(self.data.tokenizer.itos)
+
+    def collate_items(self, dataset: Any, items: list[Any]) -> dict[str, torch.Tensor]:
+        return collate(items, dataset.tokenizer.pad_id)
+
+    def run_eval(self, dataset: Any) -> Any:
+        """In-training evaluation of one split; returns an object with `.metrics` holding at
+        least `acc` and `lm_loss`."""
+        return evaluate(self.model, dataset, self.device, batch_size=self.cfg.eval.batch_size,
+                        max_cot_tokens=self.cfg.eval.max_cot_tokens, max_len=self.cfg.model.max_len,
+                        amp=self.amp)
+
+    def log_eval(self, eval_log: CsvLogger, m: dict[str, Any]) -> None:
+        eval_log.log(step=self.step, epoch=self.epoch, split=self.cfg.train.eval_split, acc=m["acc"],
+                     nll2=m["nll2"], lm_loss=m["lm_loss"], exact_match=m["exact_match"],
+                     forced_end_rate=m["forced_end_rate"], acc_rule_wrong=m["acc_rule_wrong"],
+                     rule_acc=m["rule_acc"], best_acc=self.best["acc"],
+                     bad_evals=self.bad_evals, eval_s=m["eval_s"], acc_rule_tie=m["acc_rule_tie"],
+                     acc_rule_not_right=m["acc_rule_not_right"])
 
     # ---- checkpoints ------------------------------------------------------------------
     def state(self) -> dict[str, Any]:
@@ -285,7 +315,9 @@ class Trainer:
         lr = lr_at(self.step, t.lr, t.warmup_steps, self.total_steps, t.min_lr_ratio, t.lr_schedule)
         for group in self.optimizer.param_groups:
             group["lr"] = lr
-        batches = list(micro_batches(self.data.train, index, self.micro))
+        train = self.data.train
+        batches = [self.collate_items(train, [train[j] for j in index[i: i + self.micro]])
+                   for i in range(0, len(index), self.micro)]
         n_tokens = sum(int((b["labels"] != IGNORE_INDEX).sum()) for b in batches)
         self.optimizer.zero_grad(set_to_none=True)
         loss_total, real_tokens, padded_tokens = 0.0, 0, 0
@@ -313,10 +345,7 @@ class Trainer:
     # ---- evaluation during training ---------------------------------------------------
     def evaluate_now(self, eval_log: CsvLogger) -> dict[str, Any]:
         t0 = time.perf_counter()
-        result = evaluate(self.model, self.eval_ds, self.device, batch_size=self.cfg.eval.batch_size,
-                          max_cot_tokens=self.cfg.eval.max_cot_tokens, max_len=self.cfg.model.max_len,
-                          amp=self.amp)
-        m = result.metrics
+        m = self.run_eval(self.eval_ds).metrics
         if is_better(m["acc"], m["lm_loss"], self.best["acc"], self.best["loss"]):
             self.best = {"acc": m["acc"], "loss": m["lm_loss"], "step": self.step, "epoch": self.epoch}
             self.bad_evals = 0
@@ -324,12 +353,7 @@ class Trainer:
         else:
             self.bad_evals += 1
         m["eval_s"] = time.perf_counter() - t0
-        eval_log.log(step=self.step, epoch=self.epoch, split=self.cfg.train.eval_split, acc=m["acc"],
-                     nll2=m["nll2"], lm_loss=m["lm_loss"], exact_match=m["exact_match"],
-                     forced_end_rate=m["forced_end_rate"], acc_rule_wrong=m["acc_rule_wrong"],
-                     rule_acc=m["rule_acc"], best_acc=self.best["acc"],
-                     bad_evals=self.bad_evals, eval_s=m["eval_s"], acc_rule_tie=m["acc_rule_tie"],
-                     acc_rule_not_right=m["acc_rule_not_right"])
+        self.log_eval(eval_log, m)
         return m
 
     def attention_diagnostics(self) -> dict[str, float]:
@@ -359,7 +383,7 @@ class Trainer:
         save_config(cfg, self.run_dir / "config.yaml")
         start = self.resumed_step if resumed else None
         train_log = CsvLogger(self.results_dir / "train_log.csv", TRAIN_FIELDS, resume_from=start)
-        eval_log = CsvLogger(self.results_dir / "eval_log.csv", EVAL_FIELDS, resume_from=start)
+        eval_log = CsvLogger(self.results_dir / "eval_log.csv", self.eval_fields, resume_from=start)
         epoch_log = CsvLogger(self.results_dir / "epoch_log.csv", EPOCH_FIELDS, key="step", resume_from=start)
         diag_fields = list(self.attention_diagnostics())
         diag_log = (CsvLogger(self.results_dir / "attention_log.csv", ["epoch", "step", *diag_fields],
@@ -393,6 +417,9 @@ class Trainer:
                     self.status = self.should_stop(m["acc"]) or self.status
                     if self.status != "running":
                         break
+                if t.max_steps is not None and self.step >= t.max_steps:
+                    self.status = "completed"
+                    break
                 if t.ckpt_every and self.step % t.ckpt_every == 0:
                     self.save_last()
                 if self.session_over(session_start):
@@ -422,13 +449,19 @@ class Trainer:
             diag = self.attention_diagnostics() if diag_log else {}
             if diag_log:
                 diag_log.log(epoch=self.epoch, step=self.step, **diag)
-            self.say(self.epoch_line(train_s, eval_s, tokens, mean_loss, m) + diag_summary(diag))
+            line = self.epoch_line(train_s, eval_s, tokens, mean_loss, m)
+            if line:
+                self.say(line + diag_summary(diag))
             if not t.ckpt_every and self.status == "running":
                 self.save_last()                 # end-of-epoch checkpoint
         if self.status == "running":             # all epochs done
             self.status = "completed"
         self.save_last()                         # records the final status before evaluating
         return self.finish()
+
+    def budget_epochs(self) -> int:
+        """Epochs of the whole budget (max_epochs, or fewer when train.max_steps binds)."""
+        return math.ceil(self.total_steps / self.steps_per_epoch)
 
     def session_over(self, session_start: float) -> bool:
         t = self.cfg.train
@@ -450,6 +483,32 @@ class Trainer:
             self.save_best({})
         best = load_checkpoint(self.run_dir / "best.pt")
         self.model.load_state_dict(best["model"])
+        metrics = self.final_metrics(best)
+        record = {
+            "run_name": self.run_name, "exp_id": cfg.exp_id, "seed": cfg.seed, "config_hash": self.hash,
+            "model": cfg.model.name, "fmt": cfg.data.fmt, "status": self.status, "settings": self.run_settings(),
+            "params_real": count_real_params(self.model),
+            "best": dict(self.best), "steps": self.step, "epochs": self.epoch,
+            "train_minutes": self.train_seconds / 60, "metrics": metrics,
+            **self.extra_record(),
+            "timing": epoch_timing(self.results_dir / "epoch_log.csv"),
+            "git": git_info(), "env": env_info(),
+            "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "config": config_to_dict(cfg),
+        }
+        (self.results_dir / "final.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+        append_jsonl(self.paths.results / "runs.jsonl", {k: v for k, v in record.items() if k != "config"})
+        self.finished = True
+        self.save_last()
+        self.say(timing_summary(self.results_dir / "epoch_log.csv", self.budget_epochs()))
+        self.say(f"done: {self.status} after {self.epoch} epochs / {self.step} steps; "
+                 f"results in {self.results_dir}")
+        return record
+
+    def final_metrics(self, best: dict[str, Any]) -> dict[str, Any]:
+        """Evaluate the loaded best.pt once on the eval split and on test (each with its
+        held-out-hops block), writing the prediction CSVs."""
+        cfg = self.cfg
         splits = [cfg.train.eval_split, "test"] if cfg.train.eval_split != "test" else ["test"]
         metrics: dict[str, Any] = {}
         for split in splits:
@@ -458,6 +517,15 @@ class Trainer:
                 write_csv(self.results_dir / f"predictions_{name}.csv", result.rows, PREDICTION_FIELDS)
                 metrics[name] = strip_nan(result.metrics)
                 self.say(format_metrics(f"{name} @ best epoch {best['epoch']}", result.metrics))
+        return metrics
+
+    def extra_record(self) -> dict[str, Any]:
+        """Extra top-level fields of the run record (none for ProsQA)."""
+        return {}
+
+    def run_settings(self) -> dict[str, Any]:
+        """The settings block of the run record."""
+        cfg = self.cfg
         m, t, d = cfg.model, cfg.train, cfg.data
         model_settings = {f.name: getattr(m, f.name) for f in dataclasses.fields(ModelConfig) if f.name != "name"}
         settings = {**model_settings, "d_model": m.d_model, "mlp_hidden": self.mlp_hidden,
@@ -471,25 +539,7 @@ class Trainer:
                     "max_epochs": t.max_epochs, "patience": t.patience, "eval_split": t.eval_split}
         for key in unused_model_settings(m):   # as in the run name: only settings the model uses
             settings.pop(key, None)
-        record = {
-            "run_name": self.run_name, "exp_id": cfg.exp_id, "seed": cfg.seed, "config_hash": self.hash,
-            "model": m.name, "fmt": cfg.data.fmt, "status": self.status, "settings": settings,
-            "params_real": count_real_params(self.model),
-            "best": dict(self.best), "steps": self.step, "epochs": self.epoch,
-            "train_minutes": self.train_seconds / 60, "metrics": metrics,
-            "timing": epoch_timing(self.results_dir / "epoch_log.csv"),
-            "git": git_info(), "env": env_info(),
-            "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "config": config_to_dict(cfg),
-        }
-        (self.results_dir / "final.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
-        append_jsonl(self.paths.results / "runs.jsonl", {k: v for k, v in record.items() if k != "config"})
-        self.finished = True
-        self.save_last()
-        self.say(timing_summary(self.results_dir / "epoch_log.csv", t.max_epochs))
-        self.say(f"done: {self.status} after {self.epoch} epochs / {self.step} steps; "
-                 f"results in {self.results_dir}")
-        return record
+        return settings
 
     # ---- printing ---------------------------------------------------------------------
     def header(self, resumed: bool) -> str:
@@ -497,14 +547,11 @@ class Trainer:
         what = (f"resuming at step {self.step} (epoch {self.epoch}, batch {self.batch_in_epoch})"
                 if resumed else "starting a new run")
         env = env_info()
-        data = self.data
-        held_out = (f"; held-out hops {hops_label(data.test_ood.records)} reported separately: "
-                    f"valid {len(data.valid_ood or [])}, test {len(data.test_ood)}"
-                    if data.test_ood is not None else "")
         schedule = (f"cosine to {t.min_lr_ratio:g} x lr" if t.lr_schedule == "cosine" else "constant")
         tied = cfg.model.tie_embeddings and "tie_embeddings" not in unused_model_settings(cfg.model)
-        layout = "".join([" (re-laid out every epoch)" if cfg.data.reshuffle_each_epoch else "",
-                          " (random node ids)" if cfg.data.relabel_nodes else ""])
+        budget = f"max {t.max_epochs} epochs = {self.total_steps} steps"
+        if t.max_steps is not None:
+            budget = f"at most {self.total_steps} steps (train.max_steps={t.max_steps})"
         return "\n".join([
             f"run {self.run_name}: {what}",
             f"  device {self.device} ({env['gpu'] or 'cpu'}), amp={self.amp}, torch {env['torch']}, "
@@ -514,17 +561,26 @@ class Trainer:
             f"dropout={cfg.model.dropout:g}, {cfg.model.activation}{', tied head' if tied else ''}, "
             f"{count_real_params(self.model):,} real parameters",
             f"  {attention_summary(cfg.model)}",
-            f"  data {cfg.data.name}/{cfg.data.format}/{cfg.data.fmt}{layout}, vocab {len(data.tokenizer)}: "
-            f"train {len(data.train)} (hops "
-            f"{hops_label(data.train.records)}, subset={cfg.data.train_subset}), eval on {t.eval_split} "
-            f"({len(self.eval_ds)}, hops {hops_label(self.eval_ds.records)}){held_out}",
+            self.data_line(),
             f"  optimiser AdamW lr {t.lr:g} ({schedule}, warmup {t.warmup_steps} steps), betas "
             f"{tuple(t.betas)}, weight decay {t.weight_decay:g} ({t.weight_decay_params}), "
             f"grad clip {'off' if t.grad_clip is None else f'{t.grad_clip:g}'}",
             f"  batch {t.batch_size} (micro {self.micro}), {self.steps_per_epoch} steps/epoch, "
-            f"max {t.max_epochs} epochs = {self.total_steps} steps, patience {t.patience}",
+            f"{budget}, patience {t.patience}",
             f"  checkpoints -> {self.run_dir}",
         ])
+
+    def data_line(self) -> str:
+        cfg, t, data = self.cfg, self.cfg.train, self.data
+        held_out = (f"; held-out hops {hops_label(data.test_ood.records)} reported separately: "
+                    f"valid {len(data.valid_ood or [])}, test {len(data.test_ood)}"
+                    if data.test_ood is not None else "")
+        layout = "".join([" (re-laid out every epoch)" if cfg.data.reshuffle_each_epoch else "",
+                          " (random node ids)" if cfg.data.relabel_nodes else ""])
+        return (f"  data {cfg.data.name}/{cfg.data.format}/{cfg.data.fmt}{layout}, vocab {len(data.tokenizer)}: "
+                f"train {len(data.train)} (hops "
+                f"{hops_label(data.train.records)}, subset={cfg.data.train_subset}), eval on {t.eval_split} "
+                f"({len(self.eval_ds)}, hops {hops_label(self.eval_ds.records)}){held_out}")
 
     def epoch_line(self, train_s: float, eval_s: float, tokens: int, loss: float,
                    m: dict[str, Any] | None) -> str:
@@ -569,9 +625,17 @@ def evaluate_block(model: nn.Module, dataset: ProsQADataset, name: str, cfg: Con
     return result
 
 
+def make_trainer(cfg: Config, paths: Paths | None = None, quiet: bool = False) -> Trainer:
+    """The trainer for `cfg`: the Stage B trainer for the synthetic tasks, else ProsQA's."""
+    if cfg.data.name in SYNTH_TASKS:
+        from qair.tasks.trainer import SynthTrainer   # local: qair.tasks.trainer imports this module
+        return SynthTrainer(cfg, paths, quiet)
+    return Trainer(cfg, paths, quiet)
+
+
 def train(cfg: Config, paths: Paths | None = None, quiet: bool = False) -> dict[str, Any]:
     """Train (or resume, or report) the run described by `cfg`."""
-    return Trainer(cfg, paths, quiet).run()
+    return make_trainer(cfg, paths, quiet).run()
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -1,0 +1,6 @@
+# A8 on T1 (retrieval, the control): Q1-circuit reading out the classical mixture of the values (no
+# interference terms); exactly Q1's parameters.
+_base_: Q1_t1.yaml
+exp_id: A8_t1
+model:
+  mixing: incoherent

@@ -121,8 +121,9 @@ qair-v2/
 │   ├── base.yaml               # shared defaults
 │   ├── data/prosqa.yaml
 │   ├── model/{softmax_gpt,quantum_gpt}.yaml
-│   ├── recipes/{zhu,zhu_sym}.yaml  # shared training recipes (section 7, "Training recipe")
+│   ├── recipes/{zhu,zhu_sym,stage_b}.yaml  # shared training recipes (section 7)
 │   └── experiments/            # one YAML per (model x ablation); seed set via CLI
+│       └── stage_b/            # Stage B: {A5,Q1,A8}_{t1,t3}.yaml, smoke_t3.yaml
 ├── src/qair/
 │   ├── config.py               # dataclasses + YAML loading + CLI overrides (key=value)
 │   ├── paths.py                # resolves Drive vs local paths
@@ -150,7 +151,11 @@ qair-v2/
 │   │   ├── core.py             # vocabulary, problems, slot/token encodings, nested splits
 │   │   ├── retrieval.py        # T1
 │   │   ├── elimination.py      # T3 (version 2); elimination_v1.py: the failed version 1
-│   │   └── audit.py            # shortcut audit: python -m qair.tasks.audit TASK
+│   │   ├── audit.py            # shortcut audit: python -m qair.tasks.audit TASK
+│   │   ├── data.py             # suites as datasets (per-epoch re-layout), K-candidate evaluation
+│   │   ├── trainer.py          # the Stage B trainer (qair.train's Trainer with task hooks)
+│   │   ├── frozen.py           # frozen tasks; refuses main and Q1 runs before the freeze
+│   │   └── calibrate.py        # A5 calibration: plan / run / report (amendment A-5)
 │   ├── analysis/
 │   │   ├── probe_frontier.py   # Phase 6 mechanism analysis
 │   │   └── interference.py
@@ -161,7 +166,7 @@ qair-v2/
 │   ├── bench_qdevices.py           # PennyLane device benchmark (run on Colab T4)
 │   └── preflight_retrieval.py      # CPU toy: can Born attention learn retrieval? (Phase 3a)
 ├── thesis_assets/tables/           # generated LaTeX tables that go into the thesis
-├── notebooks/colab_driver.ipynb
+├── notebooks/{colab_driver,kaggle_driver}.ipynb   # Kaggle: Stage B softmax runs (decision D6)
 └── tests/                          # pytest, CPU only, the whole suite runs in < 60 s
 ```
 
@@ -490,8 +495,12 @@ predictions added here before they are built. Every task that is built is report
 
 Common setup (every task, every model):
 - **Generator** `qair.tasks` (our own code). A solver checks that every problem has
-  exactly one correct candidate. The generator version and its seeds are hashed into the
-  cache name. It is frozen after calibration and never changed after a Q1 run.
+  exactly one correct candidate. The problems are a pure function of the generator
+  version and the split seeds, so they are regenerated for every run (about 2 s) instead
+  of cached; a fingerprint of every problem (`qair.tasks.core.fingerprint`) is logged with
+  every run (decided 2026-12-16). It is frozen after calibration and never changed after a
+  Q1 run: `qair.tasks.frozen` records the frozen fingerprint, lr, knobs and layout, and
+  until then the trainer refuses every run except A5 calibration seeds and smoke runs.
 - **Symbols:** a pool of 64 symbol tokens. Each problem draws distinct random symbols for
   its entities, properties and candidates, so no symbol has a fixed role. The relation
   tokens are fixed.
@@ -537,7 +546,13 @@ Common setup (every task, every model):
     head, tanh GELU, batch 64;
   - constant lr, chosen from {3e-4, 1e-3} on A5 only (calibration seeds);
   - at most 20k steps, evaluation every 500 steps, patience 10, best checkpoint on valid
-    accuracy.
+    accuracy;
+  - not stated in the pre-registration, fixed 2026-12-16 before calibration (as in
+    `zhu_sym`): no gradient clipping, no warmup; 320 learned positions (the longest input
+    is the token format with 18 extra T3 facts at K = 10: 319). All in
+    `configs/recipes/stage_b.yaml`.
+  - Calibration runs are evaluated at the end on valid only (`eval.final_splits=[valid]`),
+    so the test sets stay unseen until the main runs.
 - **Seeds:** 5 per (model, task, N) cell, from seed 0. Raised to 10 for T3 if A5's
   seed-to-seed SD at N = 8k (calibration) exceeds 3 points. Calibration seeds (900-902)
   are never reused.
@@ -861,6 +876,10 @@ Pick the best checkpoint on **valid**, report on **test** once.
 | `train.weight_decay_params` | `matrices`, `all` | `matrices` (`zhu_sym`: `all`) | Which parameters get weight decay. Hashed. |
 | `train.grad_clip` | number > 0, or `null` | 1.0 (`zhu_sym`: `null`) | `null` = no clipping (the norm is still logged). Hashed. |
 | `train.batch_size` | integer ≥ 1 | 64 (`zhu_sym`: 256) | Effective batch per optimizer step; `train.micro_batch_size` splits it (exact accumulation). Hashed. |
+| `train.max_steps` | integer ≥ 1, or `null` | `null` (`stage_b`: 20000) | Also stop (status completed) at this many optimizer steps. When set, the run name shows `st{max_steps}` in place of `e{max_epochs}`. Hashed when set. |
+| `data.task_knobs` | mapping | `{}` | Stage B only: generator knobs (T3: `{n_extra: m}`); the key `strata` replaces the in-distribution strata (T1's knob P). Hashed when set. |
+| `data.layout` | `random`, `blocked` | `random` | Stage B only: amendment A-5's easier T3 layout (query first, then the HAS facts, then the evidence). Hashed when set. |
+| `eval.final_splits` | subset of `valid`, `test`, `ood` | all three | Stage B only: the splits evaluated once with best.pt at the end (calibration: `[valid]`). Not hashed. |
 
 In the Colab form (cell 3), blank fields keep the experiment config's value, so picking
 B1_zhu with an untouched form reproduces `configs/experiments/B1_zhu.yaml` exactly (tested).
@@ -869,8 +888,10 @@ Run names include these settings plus a short config hash:
 `{exp_id}_q{n_qubits}c{circuit_layers}k{think_steps}_n{train_subset}_e{max_epochs}p{patience}_{hash6}_s{seed}`.
 Settings a model doesn't use are left out of its run name and config hash, so the softmax
 models (B1, B2, A5) are named `{exp_id}_q{n_qubits}_n{train_subset}_e{max_epochs}p{patience}_{hash6}_s{seed}`
-(e.g. `B1_q6_nfull_e50p10_<hash6>_s0`). `n_qubits` is in every run name, since it sets the
-width of every model. Which model ignores which settings is listed in one place,
+(e.g. `B1_q6_nfull_e50p10_<hash6>_s0`). With a step budget (`train.max_steps`, Stage B), the
+`e{max_epochs}` part becomes `st{max_steps}` (e.g. `A5_t3_q5_n8000_st20000p10_<hash6>_s900`).
+`n_qubits` is in every run name, since it sets the width of every model. Which model
+ignores which settings is listed in one place,
 `qair.config.UNUSED_MODEL_SETTINGS`; a model not listed there keeps them all.
 The config hash covers everything that changes what is trained. It leaves out the seed
 (which is in the name), paths, evaluation-only settings, session-only settings

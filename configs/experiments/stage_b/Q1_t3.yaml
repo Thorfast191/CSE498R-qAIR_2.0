@@ -1,0 +1,5 @@
+# Q1-circuit on T3 (elimination v2, the main task): interference attention (A-1 encoding, circuit gates, Pauli
+# readout; classically simulated) with the softmax baselines' tied head (decision D2).
+# Not to be run before the task is frozen after calibration (CLAUDE.md section 7).
+_base_: [../../base.yaml, ../../data/t3.yaml, ../../model/quantum_gpt.yaml, ../../recipes/stage_b.yaml]
+exp_id: Q1_t3

@@ -5,6 +5,9 @@ Attention logits are β_h · q·k / √d_head with a learnable per-head temperat
 gets a learnable per-head sharpness/temperature). The output head is a plain Linear
 layer followed by log-softmax; with `model.tie_embeddings` its weight is the input
 embedding matrix and it has no bias, as in GPT-2 (Zhu et al.'s code uses GPT-2).
+
+`model.early_collapse` gives A7c, the classical twin of A7: after attention, each head's
+output vector keeps only its largest-magnitude coordinate, set to +-1 (straight-through).
 """
 from __future__ import annotations
 
@@ -15,17 +18,21 @@ import torch.nn.functional as F
 from torch import nn
 
 from qair.config import ModelConfig
+from qair.layers.collapse import collapse_top1
 from qair.models.skeleton import GPT, INIT_STD, init_linear
 
 
 class SoftmaxAttention(nn.Module):
-    """Causal multi-head softmax attention with a learnable per-head temperature."""
+    """Causal multi-head softmax attention with a learnable per-head temperature
+    (and, for A7c, a top-1 collapse of each head's output)."""
 
-    def __init__(self, d_model: int, n_heads: int, n_layers: int, dropout: float = 0.0) -> None:
+    def __init__(self, d_model: int, n_heads: int, n_layers: int, dropout: float = 0.0,
+                 early_collapse: bool = False) -> None:
         super().__init__()
         if d_model % n_heads:
             raise ValueError(f"d_model {d_model} is not divisible by n_heads {n_heads}")
         self.n_heads, self.d_head, self.dropout = n_heads, d_model // n_heads, dropout
+        self.early_collapse = early_collapse
         self.qkv = nn.Linear(d_model, 3 * d_model)
         self.proj = nn.Linear(d_model, d_model)
         self.log_temperature = nn.Parameter(torch.zeros(n_heads))  # β = exp(0) = 1
@@ -42,6 +49,8 @@ class SoftmaxAttention(nn.Module):
         q = q * self.temperature().view(1, -1, 1, 1).to(q.dtype)  # β · q·k / √d_head
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True,
                                            dropout_p=self.dropout if self.training else 0.0)
+        if self.early_collapse:                                   # A7c: (B, H, T, d_head) per head
+            y = collapse_top1(y)
         return self.proj(y.transpose(1, 2).reshape(B, T, D))
 
 
@@ -68,7 +77,8 @@ def build_softmax_gpt(cfg: ModelConfig, vocab_size: int) -> GPT:
         d_model=cfg.d_model,
         n_layers=cfg.n_layers,
         max_len=cfg.max_len,
-        make_attention=lambda _: SoftmaxAttention(cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.dropout),
+        make_attention=lambda _: SoftmaxAttention(cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.dropout,
+                                                  cfg.early_collapse),
         head=LinearHead(cfg.d_model, vocab_size, bias=not cfg.tie_embeddings),
         mlp_hidden=cfg.mlp_hidden,
         dropout=cfg.dropout,

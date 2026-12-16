@@ -1,0 +1,22 @@
+# CPU smoke run of the quantum model: a tiny Q1-circuit (linear encoding, circuit gates,
+# Pauli readout, the baselines' tied head) with every zhu_sym setting, d_model = 4 heads x 2**4 = 64 (4 "qubits" per head),
+# 2 layers, on 100 stratified 3-4-hop training problems, evaluated on the same 100 (in their
+# fixed layout). Not an experiment; never reported.
+#   python -m qair.train configs/experiments/smoke_q1.yaml
+# Overfit check (should reach ~100%): turn off the re-layout and dropout:
+#   python -m qair.train configs/experiments/smoke_q1.yaml data.reshuffle_each_epoch=false model.dropout=0
+_base_: Q1_circuit.yaml
+exp_id: smoke_q1
+data:
+  train_subset: 100
+model:
+  n_qubits: 4
+  n_heads: 4
+  n_layers: 2
+train:
+  batch_size: 20
+  lr: 3.0e-3
+  max_epochs: 300
+  patience: "off"
+  eval_split: train
+  target_acc: 1.0

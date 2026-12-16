@@ -17,6 +17,7 @@ from qair.eval import (
     breakdown,
     cot_budget,
     evaluate,
+    format_metrics,
     generate_cot,
     restricted_collapse,
     shot_accuracy,
@@ -180,3 +181,28 @@ def test_evaluate_does_not_depend_on_batch_size(fake_data) -> None:
     assert [r["cot"] for r in a.rows] == [r["cot"] for r in b.rows]
     assert [r["p_gold"] for r in a.rows] == pytest.approx([r["p_gold"] for r in b.rows], abs=1e-5)
     assert a.metrics["lm_loss"] == pytest.approx(b.metrics["lm_loss"], rel=1e-5)
+
+
+def test_rule_subsets_partition_the_problems_the_rule_does_not_get_right(fake_data) -> None:
+    """acc_rule_not_right covers exactly the rule-wrong and rule-tie problems (2026-12-12)."""
+    ds = ProsQADataset.from_cache(fake_data, "train", "no_cot", 512)
+    result = evaluate(tiny_model(len(ds.tokenizer.itos)), ds, CPU)
+    m, rows = result.metrics, result.rows
+    wrong = [r for r in rows if r["rule_correct"] == 0.0]
+    tie = [r for r in rows if r["rule_correct"] == 0.5]
+    assert (m["n_rule_wrong"], m["n_rule_tie"]) == (len(wrong), len(tie))
+    assert m["n_rule_not_right"] == len(wrong) + len(tie) > 0
+    expected = sum(r["correct"] for r in wrong + tie) / (len(wrong) + len(tie))
+    assert m["acc_rule_not_right"] == pytest.approx(expected)
+    assert (m["acc_rule_tie"] is None) == (not tie)
+    assert "rule not right" in format_metrics("train", m)
+
+
+def test_quantum_model_is_evaluated_with_the_same_protocol(fake_data) -> None:
+    """The restricted two-candidate collapse works unchanged on the Born-rule head."""
+    ds = ProsQADataset.from_cache(fake_data, "valid", "no_cot", 512)
+    torch.manual_seed(0)
+    model = build_model(ModelConfig(name="quantum_gpt", n_qubits=3, n_heads=2, n_layers=2), len(ds.tokenizer.itos))
+    result = evaluate(model.eval(), ds, CPU, batch_size=1, shots=[1, 10], shot_repeats=2)
+    assert 0 <= result.metrics["acc"] <= 1 and result.metrics["nll2"] > 0
+    assert all(0 < r["p_gold"] < 1 for r in result.rows)

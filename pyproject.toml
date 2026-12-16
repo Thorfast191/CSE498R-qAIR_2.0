@@ -17,7 +17,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+# pennylane: only the test that checks the circuit gates against PennyLane (skipped without it),
+# and later the Q3 head (Phase 3b).
+dev = ["pytest>=8.0", "pennylane>=0.38"]
 wandb = ["wandb>=0.17"]
 
 [tool.setuptools.packages.find]

@@ -7,6 +7,7 @@ import pytest
 
 from qair.config import (
     Config,
+    QUANTUM_ONLY_SETTINGS,
     ConfigError,
     cli_config,
     config_hash,
@@ -125,8 +126,15 @@ def test_run_name_contains_settings_hash_and_seed() -> None:
 def test_softmax_run_name_leaves_out_circuit_layers_and_think_steps() -> None:
     cfg = load_config(None, ["exp_id=B1", "model.n_qubits=5"])
     assert cfg.run_name == f"B1_q5_nfull_e50p10_{config_hash(cfg)[:6]}_s0"   # n_qubits always stays
-    assert unused_model_settings(cfg.model) == ("circuit_layers", "think_steps")
-    assert unused_model_settings(load_config(None, ["model.name=quantum_gpt"]).model) == ()
+    assert unused_model_settings(cfg.model) == ("circuit_layers", "think_steps", *QUANTUM_ONLY_SETTINGS)
+    # The quantum model uses every setting except parameter matching (only baselines are
+    # matched to it). Its head is the baselines' (decision D2), so it can be tied like theirs;
+    # the optional Born head cannot share the real embedding.
+    assert unused_model_settings(load_config(None, ["model.name=quantum_gpt"]).model) == ("match_params_to",)
+    assert unused_model_settings(load_config(None, ["model.name=quantum_gpt", "model.born_head=true"]).model) == \
+        ("tie_embeddings", "match_params_to")
+    with pytest.raises(ConfigError, match="encoding"):
+        load_config(None, ["model.name=quantum_gpt", "model.encoding=sphere"])
 
 
 def test_width_follows_n_qubits() -> None:

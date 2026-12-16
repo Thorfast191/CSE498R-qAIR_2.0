@@ -1,0 +1,7 @@
+# A1: Q1-circuit with real coefficients |a| (Born(|a|)): no phase in the attention
+# coefficients. The values stay complex, so A1 still interferes through them; A8 is the
+# no-interference control. Same parameters as Q1-circuit (CLAUDE.md section 7).
+_base_: Q1_circuit.yaml
+exp_id: A1
+model:
+  coeff_phase: false

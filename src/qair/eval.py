@@ -36,6 +36,9 @@ Rule-based reference (every block)
     acc_rule_wrong: the model's accuracy on the problems where the rule picks the wrong
         candidate (n_rule_wrong of them). A HEADLINE metric: a model that only counts
         parents scores 0 there, so it isolates reasoning from this shortcut.
+    acc_rule_tie: accuracy where both candidates have as many parents (n_rule_tie), so the
+        rule gives no signal; acc_rule_not_right: wrong or tied (n_rule_not_right), the
+        larger shortcut-free subset. Secondary metrics (decided 2026-12-12).
 
 Hop blocks
     With `data.train_hops` set (e.g. 3-4), valid and test are each reported as two blocks:
@@ -298,12 +301,17 @@ def evaluate(model: nn.Module, dataset: ProsQADataset, device: torch.device, *,
 
     n = len(rows)
     rule_wrong = [r for r in rows if r["rule_correct"] == 0.0]
+    rule_tie = [r for r in rows if r["rule_correct"] == 0.5]
     metrics: dict[str, Any] = {
         "n": n,
         "acc": statistics.fmean(r["correct"] for r in rows),
         "rule_acc": statistics.fmean(r["rule_correct"] for r in rows),
         "n_rule_wrong": len(rule_wrong),
-        "acc_rule_wrong": statistics.fmean(r["correct"] for r in rule_wrong) if rule_wrong else None,
+        "acc_rule_wrong": subset_acc(rule_wrong),
+        "n_rule_tie": len(rule_tie),
+        "acc_rule_tie": subset_acc(rule_tie),
+        "n_rule_not_right": len(rule_wrong) + len(rule_tie),
+        "acc_rule_not_right": subset_acc(rule_wrong + rule_tie),
         "nll2": nll2 / n,
         "lm_loss": lm_nll / max(lm_tokens, 1),
         "exact_match": statistics.fmean(r["exact_match"] for r in rows),
@@ -319,6 +327,11 @@ def evaluate(model: nn.Module, dataset: ProsQADataset, device: torch.device, *,
     return EvalResult(metrics=metrics, rows=rows)
 
 
+def subset_acc(rows: Sequence[dict[str, Any]]) -> float | None:
+    """Mean accuracy of a subset of rows, or None when it is empty."""
+    return statistics.fmean(r["correct"] for r in rows) if rows else None
+
+
 def format_metrics(name: str, m: dict[str, Any]) -> str:
     """A readable multi-line summary of one evaluation (block)."""
     hops = ""
@@ -329,6 +342,10 @@ def format_metrics(name: str, m: dict[str, Any]) -> str:
     if "rule_acc" in m:                      # absent in records written before 2026-12-11
         lines.append(f"  acc on rule-wrong problems: {fmt_acc(m['acc_rule_wrong'])} (n={m['n_rule_wrong']})   "
                      f"fewer-parents rule: {m['rule_acc']:.4f}")
+    if "acc_rule_tie" in m:                  # absent in records written before 2026-12-12
+        lines.append(f"  acc on rule ties: {fmt_acc(m['acc_rule_tie'])} (n={m['n_rule_tie']})   "
+                     f"rule not right (wrong or tied): {fmt_acc(m['acc_rule_not_right'])} "
+                     f"(n={m['n_rule_not_right']})")
     if m.get("forced_end_rate") is not None:
         lines.append(f"  forced endings: {m['forced_end_rate']:.3f}   mean chain length: "
                      f"{m['mean_cot_tokens']:.1f} tokens")

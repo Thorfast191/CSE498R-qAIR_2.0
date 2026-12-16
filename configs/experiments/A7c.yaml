@@ -1,0 +1,8 @@
+# A7c, the classical twin of A7: A5 (softmax, parameter-matched to Q1-circuit) with each
+# head's output collapsed to its largest coordinate (sign kept, unit norm,
+# straight-through) after every layer. A7 vs A7c: does collapse hurt superposition more
+# than it hurts classical attention?
+_base_: A5.yaml
+exp_id: A7c
+model:
+  early_collapse: true

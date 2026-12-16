@@ -1,0 +1,19 @@
+# Quantum-inspired GPT with interference attention (CLAUDE.md section 6), classically
+# simulated. Width comes from n_qubits for every model: d_head = 2**n_qubits ("qubits" per
+# head, read as an exact 2^n-dimensional state), d_model = n_heads * d_head.
+# These are the main model's (Q1-circuit's) settings; ablations change one of them.
+model:
+  name: quantum_gpt
+  encoding: linear      # psi = unit(W_r x + i W_i x) per head (amendment A-1, 2026-12-13)
+  gate_type: circuit    # RY, RZ on every qubit + CNOT chain, circuit_layers times (PennyLane-checked)
+  circuit_layers: 4
+  readout: pauli        # unnormalised Z_i, Z_iZ_j and ||psi||^2 per head
+  pauli_order: 2
+  norm: born            # Born normalisation with per-head sharpness beta
+  coeff_phase: true     # complex coefficients (phase interference)
+  mixing: coherent      # superposition of the values
+  early_collapse: false
+  use_unitary: true
+  use_phase: true
+  born_head: false      # the softmax baseline's own head (tied under zhu_sym), as for every model:
+                        # the Born-rule head failed the retrieval pre-flight (decision D2, 2026-12-13)

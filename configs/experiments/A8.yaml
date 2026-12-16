@@ -1,0 +1,8 @@
+# A8, the decoherent control (Stage 1, mechanism comparison): Q1-circuit reading out the
+# classical mixture sum_j |c_ij|^2 |v_j><v_j| instead of the superposition sum_j c_ij |v_j>,
+# so every interference (cross) term is dropped, as a dephasing channel would. Exactly the
+# same parameters as Q1-circuit. Q1-circuit vs A8: does interference itself help?
+_base_: Q1_circuit.yaml
+exp_id: A8
+model:
+  mixing: incoherent

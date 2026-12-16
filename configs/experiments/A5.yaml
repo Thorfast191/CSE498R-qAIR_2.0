@@ -1,0 +1,11 @@
+# A5, THE KEY CONTROL (Stage 1, primary comparison): the softmax GPT of B1_zhu_sym with only
+# its MLP hidden width resized so its real-DOF count matches Q1-circuit's (within 1%; the
+# width is computed when the model is built, qair.models.registry). Same zhu_sym recipe
+# and data. 3 seeds.
+#   python -m qair.train configs/experiments/A5.yaml seed=0 train.max_minutes=170
+_base_: [../base.yaml, ../data/prosqa.yaml, ../model/softmax_gpt.yaml, ../recipes/zhu_sym.yaml]
+exp_id: A5
+data:
+  fmt: no_cot
+model:
+  match_params_to: quantum_gpt

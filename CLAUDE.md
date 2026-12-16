@@ -15,12 +15,15 @@ reasoning paths in parallel and reason better than sequential CoT at the same si
 ProsQA, replacing softmax attention with **interference attention**:
 complex states, learned unitary rotations (main model: parameterised **circuit** gates;
 dense unitaries as an upper-bound variant), Born-rule normalisation in place of softmax,
-complex value mixing so phases can cancel, and a Born-rule output head.
+complex value mixing so phases can cancel, and Pauli expectations (soft measurements) read
+back into the residual stream. The output head is the baselines' own softmax head (decision
+D2, 2026-12-13: the Born-rule output head failed the retrieval pre-flight, section 12), so
+the quantum and classical models differ in the attention only.
 
 **Core claim: deferred measurement.** CoT collapses to one discrete token after every
 step. Our model keeps only *soft* measurements (expectation values) inside the network and
 collapses once, at the output. Training uses next-token NLL over the vocabulary; evaluation
-collapses over the two answer candidates (Born rule for the quantum models). Ablation A7
+collapses over the two answer candidates. Ablation A7
 ("early collapse") forces a hard collapse after every layer to test whether deferring
 measurement is what matters.
 
@@ -103,6 +106,7 @@ qair-v2/
 │   │   ├── symbolic.py         # symbolic graph encoding (Zhu et al. layout), from the cache
 │   │   └── dataset.py          # Dataset + collate (padding, -100 label masking)
 │   ├── layers/
+│   │   ├── circuit.py          # RY/RZ/CNOT circuit unitaries (Kronecker products), PennyLane-checked
 │   │   └── quantum_block.py    # ALREADY WRITTEN (see section 6). Extend, don't rewrite.
 │   ├── models/
 │   │   ├── skeleton.py         # shared GPT skeleton: embeddings, pre-LN blocks, MLP, head slot
@@ -110,10 +114,11 @@ qair-v2/
 │   │   ├── quantum_gpt.py      # built from layers/quantum_block.py
 │   │   └── registry.py         # build_model(cfg)
 │   ├── baselines/
-│   │   └── coconut.py          # added in Phase 5
+│   │   └── coconut.py          # B3 in Phase 3b (moved from Phase 5), B4 in Phase 5
 │   ├── train.py                # training loop, checkpoint/resume, eval every N steps
 │   ├── eval.py                 # test-set accuracy + per-difficulty breakdown
 │   ├── report.py               # status, timing and final metrics of one run (read-only)
+│   ├── bench.py                # times real training steps of an experiment (T4 benchmark)
 │   ├── analysis/
 │   │   ├── probe_frontier.py   # Phase 6 mechanism analysis
 │   │   └── interference.py
@@ -121,7 +126,8 @@ qair-v2/
 ├── scripts/
 │   ├── make_experiment_matrix.py   # writes all experiment YAMLs
 │   ├── aggregate_results.py        # runs.jsonl -> mean±std tables (CSV + LaTeX)
-│   └── bench_qdevices.py           # PennyLane device benchmark (run on Colab T4)
+│   ├── bench_qdevices.py           # PennyLane device benchmark (run on Colab T4)
+│   └── preflight_retrieval.py      # CPU toy: can Born attention learn retrieval? (Phase 3a)
 ├── thesis_assets/tables/           # generated LaTeX tables that go into the thesis
 ├── notebooks/colab_driver.ipynb
 └── tests/                          # pytest, CPU only, the whole suite runs in < 60 s
@@ -210,6 +216,13 @@ qair-v2/
 
   So the floor to beat is about 65%, not 50%, and the held-out 5-6-hop blocks are *easier*
   for the rule than the in-distribution ones.
+  Secondary metrics added 2026-12-12, reported in every block next to `acc_rule_wrong`:
+  - `acc_rule_tie`: accuracy where both candidates have the same number of parents, so
+    the rule gives no signal (test 3-4: n = 128; valid 3-4: n = 80).
+  - `acc_rule_not_right`: accuracy where the rule is wrong or tied (test n = 210, valid
+    n = 131). Its larger n gives more power.
+  
+  The headline metric stays `acc_rule_wrong`.
 - Cache: **one shared, format-independent cache** holding token-id segments (question,
   steps, answer), the two option token ids **in question order** plus which one is the
   answer, the concept-token index inside the answer, the graph (`idx_to_symbol`, `edges`,
@@ -231,8 +244,12 @@ qair-v2/
 
 This file is already written and tested (Phase 0). The pipeline below is the **target**
 after Phase 3; items marked *(Phase 3)* are not implemented yet.
-1. **Quantum encoding / superposition:** real input becomes ψ = r·e^{iθ}, unit-normalised
-   per head.
+1. **Quantum encoding / superposition:** real input x becomes ψ = unit(W_r·x + i·W_i·x),
+   unit-normalised per head and shared by q, k and v (`encoding=linear`; amendment A-1,
+   approved 2026-12-13, section 12). The circuits U_q, U_k, U_v of item 2 are then the
+   only role-specific parameters. The first form, ψ = r·e^{iθ} with r = softplus(·) and
+   θ = π·tanh(·) (`encoding=polar`, the same parameter count), failed the retrieval
+   pre-flight and is kept only for the record.
 2. **Rotation gates:** a learned unitary per head, giving q, k, v. `gate_type` *(Phase 3)*:
    - `dense`: U = exp(A − Aᴴ) (the current implementation). Used by **Q1-dense**, the
      upper-bound variant.
@@ -258,8 +275,11 @@ after Phase 3; items marked *(Phase 3)* are not implemented yet.
    d_head = 64), then a Linear layer into the real residual stream.
    The current [Re, Im] → Linear readout becomes an optional P3 variant (`readout=reim`).
 6. **Collapse:**
-   - **Training:** next-token NLL over the whole vocabulary. Quantum variants use
-     `BornHead`, p(y) = |⟨y|ψ⟩|² / Σ_y; baselines use a softmax head.
+   - **Training:** next-token NLL over the whole vocabulary, with the softmax baselines'
+     own head for **every** model (decision D2, 2026-12-13; tied to the token embedding
+     under `zhu_sym`). `BornHead`, p(y) = |⟨y|ψ⟩|² / Σ_y (`born_head=true`, outcome
+     vectors initialised with unit expected norm), is kept as an optional P3 variant: it
+     passed the retrieval pre-flight on 1 of 3 seeds (section 12).
    - **Evaluation, every model:** restricted collapse over the two candidates
      {target, neg_target}, p renormalised over the two (section 5). This is the reported
      accuracy.
@@ -279,18 +299,41 @@ after Phase 3; items marked *(Phase 3)* are not implemented yet.
      reasoning in superposition until the single final measurement.
 
 Ablation flags:
+- `encoding ∈ {linear, polar}`: `linear` for every model (A-1); `polar` is not in the matrix.
 - `gate_type ∈ {circuit, dense}`: Q1-circuit vs Q1-dense.
 - `readout ∈ {pauli, reim}`: `pauli` everywhere by default; `reim` is the optional P3
   variant.
 - `norm ∈ {born, softmax}`: A3.
-- coefficient phase *(Phase 3, new flag)*: complex a (Q1) vs |a| (A1 = Born(|a|)).
+- `coeff_phase`: complex coefficients a (Q1) vs |a| (A1 = Born(|a|)). The values v_j
+  stay complex in A1, so A1 still interferes through them. It removes the coefficient
+  phases only, not interference.
+- `mixing ∈ {coherent, incoherent}` (decided 2026-12-12): A8, the **decoherent control**.
+  - Incoherent mixing reads out a classical mixture of the values instead of their
+    superposition: per head, the Pauli features of Σ_j |c_ij|² |v_j⟩⟨v_j|.
+  - These are exactly the diagonal (j = k) terms of the coherent readout
+    ⟨φ_i|O|φ_i⟩ = Σ_jk c_ij* c_ik ⟨v_j|O|v_k⟩. Every cross term, i.e. all
+    interference, is dropped, as a dephasing channel would do.
+  - A8 has the same parameters as Q1-circuit, so it is exactly matched. Q1 vs A8 asks
+    whether interference itself helps.
+- `pauli_order ∈ {2, full}` (decided 2026-12-12): `2` (default) gives Z_i, Z_iZ_j and ‖ψ‖².
+  `full` gives all 2^n Z-strings, i.e. the whole computational-basis distribution from the
+  same shots. A diagnostic flag only, used if Q1-circuit underperforms A5, to check
+  whether the readout is the bottleneck.
 - `use_unitary`: A2. Only meaningful for `gate_type=dense`, since circuit gates are
   unitary by construction.
-- `born_head`: A4. `born_head=False` must use the head Linear(d, 2d) → Linear(2d, V) with
-  log-softmax, so it matches `BornHead`'s real DOF to within V parameters *(Phase 3)*.
+- `born_head` (decision D2, 2026-12-13): `false` for every model, the softmax baselines'
+  own head. `true` gives `BornHead`, an optional P3 variant. A4 (originally the
+  DOF-matched softmax head for a Born-head Q1) is superseded; if a Born-head variant is
+  run, its parameter matching must be designed first (it adds about 1.25M real DOF at the
+  `zhu_sym` shape).
 - `early_collapse` *(Phase 3)*: A7. After every layer, project each head's state onto its
   top-k basis states (k = 1), **renormalise** (as in a physical collapse) and **keep the
-  phase**, with a straight-through estimator for the gradient.
+  phase**, with a straight-through estimator for the gradient. The same flag on the
+  softmax GPT gives **A7c**, the classical twin (decided 2026-12-12): each head's output
+  vector y becomes sign(y_k)·e_k for its largest-magnitude coordinate k (unit norm),
+  straight-through. Collapse leaves any model only "which basis vector, which sign/phase",
+  so A7 alone mostly measures that bottleneck. A7 vs A7c asks whether collapse hurts
+  superposition more than it hurts classical attention.
 - `use_phase`: kept in code, **not in the experiment matrix.** Setting it to False makes
   only the *encoding* real and non-negative. The complex rotation gates put phases back,
   so a_ij stays complex and interference is not removed. A1 is the real "no interference"
@@ -311,8 +354,19 @@ Implementation notes:
   under AMP on a CPU-simulated tiny run, plus one short GPU run.
 - Each gate's U (`matrix_exp` or circuit product) is computed once per forward pass.
   Uq, Uk and Uv are three different matrices, so there is no repeated work to cache.
-- Sharpness: clamp |a| ≥ eps before |a|^(β−1) so masked zeros don't give NaN, and
-  parameterise β so it stays positive (e.g. β = exp(s), s initialised to 0).
+- Sharpness: parameterise β so it stays positive (β = exp(s), s initialised to 0).
+  - Computed stably as p_ij = softmax_j(β·log(|a_ij|² + ε)), which is
+    |a|^(2β) / Σ_j |a|^(2β) up to ε. The amplitudes are c_ij = √p_ij · a_ij / √(|a_ij|² + ε),
+    with ε = 1e-6.
+  - This is the same function as a·|a|^(β−1) normalised so that Σ_j|c_ij|² = 1, with no
+    NaN at masked zeros and no underflow at large β.
+- Dropout on the complex coefficients (decided 2026-12-12). The recipe's attention dropout
+  (on softmax probabilities in the baselines) becomes inverted dropout on c_ij, with the
+  same p, before the values are mixed.
+- Every parameter is stored as a real tensor (BornHead basis as re/im, circuit angles real).
+- Value mixing is linear, so Σ_j c_ij U_v ψ_j = U_v Σ_j c_ij ψ_j. U_v therefore also
+  acts as a learned measurement basis for the Pauli readout. The readout itself sees only
+  |ψ_x|², so phases reach it only through interference.
 - Complex `nn.Parameter`s (`BornHead.basis`): if GradScaler, AdamW or gradient clipping
   mishandles complex gradients, store them as separate real and imaginary parameters, as
   `RotationGate` does. Same maths, so this fallback is pre-approved.
@@ -338,8 +392,8 @@ Resolved decisions (2026-12-08):
   Phase 3 builds its hook with K = 0 as the default.
 
 - Q1-pause (P2) is the no-feedback control for Q1-think: same K, same compute, learned pause
-  embeddings, no fed-back state. **Q1-think vs Q1-pause is the key comparison of the
-  latent-thinking chapter.**
+  embeddings, no fed-back state. *Superseded 2026-12-12:* the primary step comparison is
+  now Q1-think vs B3 (section 7), and Q1-pause is the secondary compute control.
 - ProntoQA runs Q1-circuit, A1, B1 and A5 (3 seeds each); A7 is optional there.
 - A7-int (P2, Phase 3 or later): A7's hard top-1 collapse after every layer (renormalised,
   phase kept), but the answer is a learned weighted combination of per-layer 2-candidate
@@ -360,16 +414,19 @@ Resolved decisions (2026-12-08):
 | B1 | softmax GPT, `no_cot` | direct-answer baseline (original recipe; memorised, see section 12) | | P1 |
 | B1_zhu | softmax GPT, `no_cot`, Zhu et al. recipe (`configs/recipes/zhu.yaml`) | recipe check: can a baseline learn ProsQA from scratch at all? | | P1 |
 | B2_zhu | softmax GPT, `cot`, Zhu et al. recipe | recipe check with explicit CoT | | P1 |
-| B1_zhu_sym | softmax GPT, `no_cot`, symbolic encoding, Zhu et al. recipe as their code runs it (`configs/recipes/zhu_sym.yaml`) | input-format check: does the baseline learn ProsQA on their encoding? | | P1 |
+| B1_zhu_sym | softmax GPT, `no_cot`, symbolic encoding, Zhu et al. recipe as their code runs it (`configs/recipes/zhu_sym.yaml`) | **the validated baseline** (2026-12-12): reaches the paper's accuracy level, but is at chance where the fewer-parents rule is wrong (section 12) | | P1 |
 | B2_zhu_sym | softmax GPT, `cot` (shortest path of node ids), symbolic, `zhu_sym` recipe | the same with explicit CoT | | P1 |
 | A5 | **parameter-matched classical**: softmax GPT with only the MLP hidden width resized (wider or narrower, as needed) to Q1-circuit's real-DOF count | **the key control** | Q1-circuit | P1 |
-| A1 | Q1-circuit with coefficients \|a\|: Born(\|a\|) | no phase in the attention coefficients, so no destructive interference from them | Q1-circuit | P1 |
-| A7 | Q1-circuit with `early_collapse` (top-1 basis projection per head after every layer, straight-through) | "collapse like CoT" control | Q1-circuit | P1 |
+| A8 | Q1-circuit with `mixing=incoherent`: a classical mixture of the values instead of a superposition (all cross terms dropped) | **does interference itself help?** The mechanism control; Stage 1 | Q1-circuit (exact) | P1 |
+| A1 | Q1-circuit with coefficients \|a\|: Born(\|a\|) | no phase in the attention coefficients (the values stay complex, so A1 still interferes through them) | Q1-circuit | P1 |
+| A7 | Q1-circuit with `early_collapse` (top-1 basis projection per head after every layer, straight-through) | "collapse like CoT" control; run with A7c, after Stage 1 | Q1-circuit | P1 |
+| A7c | A5 with `early_collapse` on each softmax head (largest coordinate, sign kept, unit norm, straight-through) | classical twin of A7: does collapse hurt superposition more than classical attention? | Q1-circuit | P1 |
 | Q1-dense | quantum GPT, dense unitary gates, Pauli readout (same as Q1-circuit), `no_cot` | upper-bound variant; only the gates differ from Q1-circuit | | P2 |
 | B2 | softmax GPT, `cot` | explicit CoT baseline (original recipe; memorised, see section 12) | | P2 |
 | Q2 | quantum GPT (circuit), `cot` | quantum model with explicit CoT | | P2 |
-| Q1-think | Q1-circuit with K ∈ {0, 2, 4, 8} latent think steps (section 6, item 7) | deferred measurement across steps; decided after P1 results | | P2 |
-| Q1-pause | Q1-circuit with K learned pause embeddings, no fed-back state (same K, same compute) | no-feedback control; Q1-think vs Q1-pause is the key latent-thinking comparison | Q1-think | P2 |
+| Q1-think | Q1-circuit with latent think steps (section 6, item 7), Coconut-style curriculum | **primary step comparison: Q1-think vs B3** (same curriculum, K and compute; only the attention differs). Phase 3b, run whatever Stage 1 shows | | P1 |
+| B3 | softmax GPT with the same latent steps as Q1-think (Coconut-style continuous thought) | the classical side of the primary step comparison. Phase 3b (moved from Phase 5) | | P1 |
+| Q1-pause | Q1-circuit with K learned pause embeddings, no fed-back state (same K, same compute) | secondary step control (compute without feedback) | Q1-think | P2 |
 | A7-int | A7 whose answer combines the per-layer 2-candidate distributions with learned softmax layer weights (one small readout per layer) | "many committed decisions" (like self-consistency voting) vs superposition; log the layer weights | Q1-circuit | P2 |
 | ProntoQA | the second dataset (negated rules): Q1-circuit, A1, B1, A5 (3 seeds each; A7 optional) | key comparison: the Q1 vs A1 gap on ProntoQA vs ProsQA | | P2 |
 | Q1-dense-reim | Q1-dense with the [Re, Im] readout | optional readout variant (not an ablation, not matched) | | P3 |
@@ -377,8 +434,7 @@ Resolved decisions (2026-12-08):
 | A6 | Q3 with the PennyLane head replaced by a classical head (same 2-way loss) | classical twin of Q3 | Q3 | P3 |
 | A2 | `use_unitary=False` | no unitary constraint (dense gates only) | Q1-dense | P3 |
 | A3 | Q1-circuit with `norm=softmax`: softmax(β·√dh·\|a\|) | quantum encoding, classical normalisation | Q1-circuit | P3 |
-| A4 | Q1-circuit with `born_head=False` (Linear(d,2d) → Linear(2d,V)) | softmax output head | Q1-circuit | P3 |
-| B3 | Coconut-style continuous thought | Phase 5; reimplement minimally or wrap official code | | P3 |
+| A4 | *superseded by decision D2 (2026-12-13)*: every model now has the softmax head. A Born-head variant (`born_head=true`) stays in code; its matching is designed if it is run | | | P3 |
 | B4 | B3 without latent feedback | the "Illusion of Superposition" control | | P3 |
 | S* | Q1-circuit sweeps: `n_qubits` ∈ {4, 5, 6} (d_head 16/32/64, with d_model = n_heads·d_head), layers ∈ {2, 4, 6} | scaling | | P3 |
 
@@ -387,6 +443,65 @@ and A3 = softmax(β·√dh·|a|) form a clean set: Q1 vs A1 isolates phase, A1 v
 the normalisation. "Matched to" means within ±1% real DOF, enforced by a test.
 A5 may need a *narrower* MLP than B1: Q1-circuit's attention has fewer parameters than
 standard attention, so the exact width depends on the vocab size (computed in Phase 3).
+A5 and A7c set `model.match_params_to: quantum_gpt`: their MLP width is computed when the
+model is built, against Q1-circuit at the same shape (n_qubits, heads, layers, vocab), so it
+stays matched at any n_qubits.
+
+### Pre-registered analysis (decided 2026-12-12, before the first Q1 run)
+
+What the thesis claims is the **architecture**: interference attention (complex
+superposition, unitary circuit gates, phase interference that can cancel contradicting
+paths, one deferred Born-rule collapse) in place of softmax attention. Every comparison is
+between models that differ **only** in the attention block and the head, all trained with
+the validated `zhu_sym` recipe and data, unchanged.
+- **Primary comparison:** Q1-circuit vs A5, on test (3-4 hops) accuracy on rule-wrong
+  problems (`acc_rule_wrong`, n = 82).
+- **Mechanism comparison:** Q1-circuit vs A8, on the same metric.
+- **Success criterion:** the 95% confidence interval of the difference excludes 0. It
+  comes from a paired bootstrap over problems × seeds:
+  - resample the 82 problems with replacement (one draw shared by both models);
+  - independently for each model, resample its 3 seeds with replacement;
+  - the statistic is the difference of the mean accuracies; 10,000 resamples, percentile
+    interval.
+  
+  No fixed threshold. The effect size (difference in points, with this interval) is
+  always reported, whatever the outcome.
+- Model selection is unchanged: best.pt on valid accuracy (3-4 hops), never on
+  `acc_rule_wrong`. Every run started is reported; no seed is dropped.
+- Secondary metrics are reported for every model, descriptively: `acc`, `acc_rule_tie`,
+  `acc_rule_not_right`, the held-out 5-6-hop blocks (rule-wrong n = 7 on test, 0 on valid:
+  too small to show reasoning), shots and exact match.
+- No model is tuned. If a model cannot train under `zhu_sym`, any recipe change applies to
+  every model, and the baselines are re-run.
+
+### Step experiments (decided 2026-12-12, Phase 3b)
+
+Latent steps are a setting that gives the attention more room to reason, not a new thesis.
+- **Primary:** Q1-think vs B3. B3 is a softmax GPT with identical latent steps
+  (Coconut-style continuous thought): the same curriculum, K and compute. Only the
+  attention (and head) differ.
+- **Secondary:** Q1-pause, the compute control.
+- These run whatever Stage 1 shows.
+
+### Run stages and compute budget (decided 2026-12-12)
+
+Within about 200 Colab Pro units (about 100 T4-hours at roughly 2 units per hour; check
+the rate in Colab), items 1-3 always fit:
+1. Now: B1_zhu_sym seeds 1 and 2 (no new code).
+2. **Stage 1:**
+   - the T4 benchmark (`python -m qair.bench`);
+   - the Q1-circuit seed-0 prototype (the first 50 epochs of the real run, with
+     `train.stop_after_steps=2900`, then resumed);
+   - Q1-circuit, A5 and A8, 3 seeds each.
+3. **The primary step comparison:** Q1-think vs B3, 3 seeds each (Phase 3b).
+4. Whatever is left goes to A7 + A7c (fewer seeds if needed), then A1, Q1-dense,
+   Q1-pause and B2_zhu_sym.
+
+Estimate before the benchmark: items 1-3 take about 72 T4-hours, or about 83 hours with
+15% for dropped sessions, which is about 166 units.
+- If the benchmark shows a Q1 run takes 6 h or more, the softmax runs (B1 seeds, A5, B3)
+  move to free GPU time (the Colab free tier, or a Kaggle T4), so items 1-3 still fit.
+- All seeds of one model run on the same GPU type, and every run logs its GPU.
 
 Original defaults (`configs/base.yaml`, used by B1 and B2; they memorised, see section 12):
 n_qubits = 6 (so d_head = 64 and d_model = 256), heads = 4, layers = 4,
@@ -407,6 +522,8 @@ Pick the best checkpoint on **valid**, report on **test** once.
 - **Phase 3 models use the same recipe as the winning baseline.** A recipe lives in one file
   under `configs/recipes/`, which every experiment using it includes through `_base_`
   (after its model file), so it cannot drift between models.
+  **The winning recipe is `zhu_sym`** (2026-12-12; B1_zhu_sym, section 12), so every Phase 3
+  model uses `configs/recipes/zhu_sym.yaml` and the symbolic data unchanged.
 - Candidate recipes:
   - Original defaults above (`configs/base.yaml`): B1, B2. Memorised (section 12).
   - **Zhu et al. 2025** (`configs/recipes/zhu.yaml`): B1_zhu, B2_zhu. 2 layers, 12 heads ×
@@ -575,15 +692,26 @@ run) and B2_zhu, all unchanged by the 2026-12-11 keys (`data.format`,
      reference-code investigation, `data.format`, `reshuffle_each_epoch`, `relabel_nodes`,
      the `zhu_sym` recipe settings (tied head, tanh GELU, decay set, optional clipping),
      B1_zhu_sym/B2_zhu_sym, the rule-based reference metrics, and `smoke_sym.yaml`.
-3. **Quantum model:** all model changes in section 6. That means `quantum_gpt.py` via the
-   registry, the fp32 autocast guard, circuit gates plus the PennyLane equivalence test,
-   per-head sharpness β, the Pauli readout (unnormalised, plus ‖ψ‖²) for both gate types and
-   the optional [Re, Im] variant, the coefficient-phase flag (A1), the matched A4 head,
-   early collapse (A7; A7-int in Phase 3 or later), and the Q3 PennyLane head (2 candidate
-   outcomes) plus its classical twin A6. The model must already support K latent think
-   steps (K = 0 default, identical to Q1) and the Q1-pause control. Also the
-   parameter-match tests for every row of section 7, and a CPU smoke run that also overfits
-   100 training examples.
+3. **Quantum model:** all model changes in section 6. Split on 2026-12-12 into:
+   - 3a, the P1 models:
+     - `quantum_gpt.py` via the registry, and the fp32 autocast guard;
+     - circuit gates, plus the PennyLane equivalence test;
+     - per-head sharpness β;
+     - the Pauli readout (unnormalised, plus ‖ψ‖², and the `pauli_order=full` diagnostic)
+       for both gate types, plus the optional [Re, Im] variant;
+     - the coefficient-phase flag (A1), incoherent mixing (A8), and early collapse (A7,
+       plus A7c on the softmax GPT);
+     - A5/A7c width matching and the parameter-match tests;
+     - the tie and rule-not-right metrics;
+     - the CPU pre-flight (`scripts/preflight_retrieval.py`: can Born attention learn
+       retrieval?);
+     - the T4 benchmark (`qair.bench`);
+     - a CPU smoke run that overfits 100 training examples.
+   - 3b, after or alongside Stage 1:
+     - latent think steps for Q1-think and B3 (identical curriculum, K and compute);
+     - Q1-pause;
+     - A3, A7-int (A4 superseded by decision D2);
+     - the Q3 PennyLane head (2 candidate outcomes) plus its classical twin A6.
 4. **Colab:** `notebooks/colab_driver.ipynb`, `make_experiment_matrix.py` (P1/P2/P3 groups),
    `aggregate_results.py`, and a short README section "How to run on Colab".
    `scripts/bench_qdevices.py`, run on a Colab T4: compare `default.qubit` + torch +
@@ -591,7 +719,7 @@ run) and B2_zhu, all unchanged by the 2026-12-11 keys (`data.format`,
    4/6/10/16/20 qubits, batch 64, timing forward + backward. Pick the fastest device at 6
    qubits as Q3's default (it stays configurable), and write the results as a LaTeX table
    in `thesis_assets/tables/`.
-5. **Coconut baselines** B3/B4.
+5. **Coconut baselines:** B4 (B3 moved to Phase 3b on 2026-12-12).
 6. **Mechanism analysis** scripts and figures.
 7. **ProntoQA** (P2 dataset) through the Phase 1 pipeline, then (only when I ask) Track B.
 
@@ -659,3 +787,67 @@ when an experiment has established it.
   - So `acc_rule_wrong` (accuracy where the rule fails) is now reported in every block
     and treated as a headline metric (section 5), and `data.relabel_nodes` exists to check
     the index leak.
+- **2026-12-12: B1_zhu_sym is the validated baseline. It reaches the accuracy level Zhu et
+  al. report, but is at chance on the problems where the fewer-parents rule is wrong.**
+  - Setup: `configs/experiments/B1_zhu_sym.yaml` (the `zhu_sym` recipe, section 7), seed 0,
+    run `B1_zhu_sym_q6_nfull_e300poff_3d7545_s0` (Drive group `Zhu_Run_02`), git 83f4a86,
+    14,602,776 real parameters. T4: median 27.95 s per epoch, about 2.3 h for 300 epochs.
+  - Best checkpoint (epoch 245 of 300, chosen on valid accuracy):
+
+    | block | n | acc | fewer-parents rule | acc on rule-wrong problems (n) |
+    |---|---|---|---|---|
+    | valid 3-4 | 257 | 73.9% | 64.6% | 52.9% (51) |
+    | valid_ood 5-6 | 43 | 74.4% | 79.1% | undefined (0) |
+    | test 3-4 | 419 | 71.4% | 65.2% | **51.2% (82)**: 42/82, Wilson 95% CI 40.6-61.7% |
+    | test_ood 5-6 | 81 | 72.8% | 71.6% | 28.6% (7) |
+
+  - Test 3-4, split by what the rule does: 86.6% where the rule is right (n = 209), 51.2%
+    where it is wrong (n = 82), 59.4% where it ties (n = 128). On the 291 problems without
+    a tie, the model picks the rule's candidate 75.9% of the time.
+  - Training curve (valid 3-4): accuracy on rule-wrong problems averaged 31% over epochs
+    1-25 and 37% over 26-50, so early on the model mostly followed the rule. It rose slowly
+    to about 50% (window means 51-55% over epochs 201-300). Valid accuracy rose from about
+    64% to about 70%. Valid LM loss was lowest (about 0.22) around epochs 10-30 and rose to
+    about 0.55, while the training loss fell to about 0.003.
+  - Noise: over the last 40 epochs, valid rule-wrong accuracy (n = 51) moved between 39%
+    and 61% from one checkpoint to the next. The 73.9% valid accuracy is the maximum over
+    300 evaluations (mean over epochs 201-300: about 70%), so it is optimistic. Test was
+    evaluated once.
+  - Observed, cause not established: the baseline matches the paper's accuracy level (about
+    75% for no-CoT), but its margin over the rule comes from problems where the rule is
+    right or tied. Where the rule is wrong, it is at chance. So it has not learned the
+    multi-hop reachability that ProsQA asks for. The central Phase 3 question is whether a
+    model does better on these rule-wrong problems.
+  - One seed; seeds 1 and 2 are pending. Not yet a reported (3-seed) result.
+- **2026-12-13: Q1 as first specified failed the CPU retrieval pre-flight. Two components
+  caused it; amendment A-1 replaced one and decision D2 the other.**
+  - Pre-flight (`scripts/preflight_retrieval.py`): one-hop recall over 16 (key, value)
+    pairs, 563-token vocabulary (chance 6.25%), 2 layers, 4 heads × 16, 3,000 steps, log β
+    limited to a real `zhu_sym` run's reach (1.74); pass = best accuracy ≥ 90%. CPU runs,
+    not reported results.
+  - Softmax GPT: 96.4 / 100 / 99.2% (3 seeds). Q1 as specified (polar encoding, Born head):
+    17-25%. These did not fix it (all ≤ 34%): free or larger initial β, 4× the steps,
+    d_head 64, dense gates, [Re, Im] or full-Pauli readout, separate q/k/v polar
+    encodings, a per-key amplitude.
+  - A ladder from softmax to Q1, one change at a time (scratch code), passed at every
+    step of the attention as long as q, k, v came from linear maps: Born-power weights,
+    amplitude mixing, complex unit states with complex coefficients and Pauli readout (all
+    100%). It failed at two components:
+    - the polar encoding (softplus magnitude, π·tanh phase): 40-90%;
+    - the Born output head: 6.8% even on softmax attention. A sharpness exponent and
+      dim ψ = V did not help.
+  - A-1, the shared linear complex encoding (section 6, item 1), with the baselines' head,
+    3 seeds each: Q1-circuit 100 / 100 / 99.8%, A8 100 / 100 / 99.9%, A1 100 / 99.9 / 100%.
+    The polar encoding under the same conditions: 89.9 / 77.1 / 71.8%.
+  - The Born head's failure tracked its initialisation (std 0.02 per entry, outcome
+    vectors of norm about 0.16 at d = 64). With unit-norm outcome vectors it reached 98.6%
+    on softmax attention (1 seed). On A-1 attention it passed on 1 of 3 seeds: Q1-circuit
+    99.8 / 87.8 / 88.5%; A8 2 of 3 (one seed 57.5%); A1 3 of 3 by best accuracy, but one
+    seed fell from 93.8% to 37.6% by the end. Under D2's rule, fixed before the run (the
+    Born head stays only if Q1-circuit passes with it on 3 seeds), every model uses the
+    softmax baselines' head.
+  - Consequences: Q1-circuit has 12,650,904 real parameters at the `zhu_sym` shape (A5:
+    12,650,786, MLP width 2,437; B1_zhu_sym: 14,602,776) and differs from B1_zhu_sym in the
+    attention only (tested). The Born rule remains in the attention normalisation.
+  - Also observed, cause not established: a 2-layer softmax GPT did not learn the
+    induction-style form of the task (key and value as separate tokens) at toy scale.

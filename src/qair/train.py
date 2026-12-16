@@ -28,6 +28,7 @@ the global step, so a resumed run replays exactly what an uninterrupted run woul
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import json
 import math
 import time
@@ -39,13 +40,14 @@ from typing import Any, Iterator
 import torch
 from torch import nn
 
-from qair.config import (Config, cli_config, config_hash, config_to_dict, parse_hops, save_config,
-                         unused_model_settings)
+from qair.config import (Config, ModelConfig, attention_summary, cli_config, config_hash, config_to_dict,
+                         parse_hops, save_config, unused_model_settings)
 from qair.data.dataset import (IGNORE_INDEX, ProsQADataset, collate, filter_hops, hops_label, tokenizer_for,
                                split_by_hops, stratified_subset)
 from qair.data.preprocess import load_or_build
 from qair.data.tokenizer import WordTokenizer
 from qair.eval import PREDICTION_FIELDS, EvalResult, evaluate, format_metrics, strip_nan
+from qair.models.quantum_gpt import attention_stats
 from qair.models.registry import build_model
 from qair.paths import Paths, resolve_paths
 from qair.utils.ckpt import (capture_rng, env_info, git_info, load_checkpoint, load_latest,
@@ -61,7 +63,9 @@ from qair.utils.seed import set_seed
 REFERENCE_EPOCHS = 50
 TRAIN_FIELDS = ("step", "epoch", "loss", "lr", "grad_norm", "scale", "tokens", "tokens_per_s", "elapsed_s")
 EVAL_FIELDS = ("step", "epoch", "split", "acc", "nll2", "lm_loss", "exact_match", "forced_end_rate",
-               "acc_rule_wrong", "rule_acc", "best_acc", "bad_evals", "eval_s")
+               "acc_rule_wrong", "rule_acc", "best_acc", "bad_evals", "eval_s", "acc_rule_tie",
+               "acc_rule_not_right")
+DIAG_BATCH = 64   # examples of the eval split used for the per-epoch attention diagnostics
 EPOCH_FIELDS = ("epoch", "step", "train_s", "eval_s", "tokens", "padded_tokens", "tokens_per_s",
                 "loss", "eval_acc", "est_run_min", "est_full_min", "resumed")
 STOP_STATUSES = ("completed", "early_stopped", "target_reached")
@@ -212,6 +216,9 @@ class Trainer:
                                            betas=tuple(t.betas))
         self.scaler = torch.amp.GradScaler(self.device.type, enabled=self.amp)
         self.eval_ds = self.data.by_name(t.eval_split)
+        self.mlp_hidden = mlp_width(self.model)
+        diag_items = [self.eval_ds[i] for i in range(min(DIAG_BATCH, len(self.eval_ds)))]
+        self.diag_ids = collate(diag_items, self.data.tokenizer.pad_id)["input_ids"].to(self.device)
         self.steps_per_epoch = math.ceil(len(self.data.train) / t.batch_size)
         self.total_steps = t.max_epochs * self.steps_per_epoch
 
@@ -321,8 +328,15 @@ class Trainer:
                      nll2=m["nll2"], lm_loss=m["lm_loss"], exact_match=m["exact_match"],
                      forced_end_rate=m["forced_end_rate"], acc_rule_wrong=m["acc_rule_wrong"],
                      rule_acc=m["rule_acc"], best_acc=self.best["acc"],
-                     bad_evals=self.bad_evals, eval_s=m["eval_s"])
+                     bad_evals=self.bad_evals, eval_s=m["eval_s"], acc_rule_tie=m["acc_rule_tie"],
+                     acc_rule_not_right=m["acc_rule_not_right"])
         return m
+
+    def attention_diagnostics(self) -> dict[str, float]:
+        """Per-layer interference-attention diagnostics on a fixed eval batch (empty for
+        softmax models). Eval mode, no dropout: no RNG is used, so resuming stays exact."""
+        with self.autocast():
+            return attention_stats(self.model, self.diag_ids)
 
     def should_stop(self, acc: float) -> str | None:
         t = self.cfg.train
@@ -347,6 +361,9 @@ class Trainer:
         train_log = CsvLogger(self.results_dir / "train_log.csv", TRAIN_FIELDS, resume_from=start)
         eval_log = CsvLogger(self.results_dir / "eval_log.csv", EVAL_FIELDS, resume_from=start)
         epoch_log = CsvLogger(self.results_dir / "epoch_log.csv", EPOCH_FIELDS, key="step", resume_from=start)
+        diag_fields = list(self.attention_diagnostics())
+        diag_log = (CsvLogger(self.results_dir / "attention_log.csv", ["epoch", "step", *diag_fields],
+                              key="step", resume_from=start) if diag_fields else None)
         self.say(self.header(resumed))
         if t.wandb:
             warnings.warn("train.wandb=true is not wired up yet (optional, CLAUDE.md section 8); "
@@ -402,7 +419,10 @@ class Trainer:
                           loss=mean_loss, eval_acc=m["acc"] if m else None,
                           est_run_min=per_epoch * t.max_epochs / 60,
                           est_full_min=per_epoch * REFERENCE_EPOCHS / 60, resumed=partial_epoch)
-            self.say(self.epoch_line(train_s, eval_s, tokens, mean_loss, m))
+            diag = self.attention_diagnostics() if diag_log else {}
+            if diag_log:
+                diag_log.log(epoch=self.epoch, step=self.step, **diag)
+            self.say(self.epoch_line(train_s, eval_s, tokens, mean_loss, m) + diag_summary(diag))
             if not t.ckpt_every and self.status == "running":
                 self.save_last()                 # end-of-epoch checkpoint
         if self.status == "running":             # all epochs done
@@ -439,19 +459,18 @@ class Trainer:
                 metrics[name] = strip_nan(result.metrics)
                 self.say(format_metrics(f"{name} @ best epoch {best['epoch']}", result.metrics))
         m, t, d = cfg.model, cfg.train, cfg.data
-        settings = {"n_qubits": m.n_qubits, "n_heads": m.n_heads, "n_layers": m.n_layers,
-                    "d_model": m.d_model, "circuit_layers": m.circuit_layers,
-                    "think_steps": m.think_steps, "train_subset": d.train_subset,
+        model_settings = {f.name: getattr(m, f.name) for f in dataclasses.fields(ModelConfig) if f.name != "name"}
+        settings = {**model_settings, "d_model": m.d_model, "mlp_hidden": self.mlp_hidden,
+                    "train_subset": d.train_subset,
                     "train_hops": d.train_hops, "eval_hops": d.eval_hops,
                     "train_size": len(self.data.train), "lr": t.lr, "lr_schedule": t.lr_schedule,
                     "warmup_steps": t.warmup_steps, "weight_decay": t.weight_decay,
                     "weight_decay_params": t.weight_decay_params, "betas": list(t.betas),
-                    "batch_size": t.batch_size, "dropout": m.dropout, "tie_embeddings": m.tie_embeddings,
-                    "activation": m.activation, "data_format": d.format,
+                    "batch_size": t.batch_size, "data_format": d.format,
                     "reshuffle_each_epoch": d.reshuffle_each_epoch, "relabel_nodes": d.relabel_nodes,
                     "max_epochs": t.max_epochs, "patience": t.patience, "eval_split": t.eval_split}
         for key in unused_model_settings(m):   # as in the run name: only settings the model uses
-            del settings[key]
+            settings.pop(key, None)
         record = {
             "run_name": self.run_name, "exp_id": cfg.exp_id, "seed": cfg.seed, "config_hash": self.hash,
             "model": m.name, "fmt": cfg.data.fmt, "status": self.status, "settings": settings,
@@ -483,6 +502,7 @@ class Trainer:
                     f"valid {len(data.valid_ood or [])}, test {len(data.test_ood)}"
                     if data.test_ood is not None else "")
         schedule = (f"cosine to {t.min_lr_ratio:g} x lr" if t.lr_schedule == "cosine" else "constant")
+        tied = cfg.model.tie_embeddings and "tie_embeddings" not in unused_model_settings(cfg.model)
         layout = "".join([" (re-laid out every epoch)" if cfg.data.reshuffle_each_epoch else "",
                           " (random node ids)" if cfg.data.relabel_nodes else ""])
         return "\n".join([
@@ -490,9 +510,10 @@ class Trainer:
             f"  device {self.device} ({env['gpu'] or 'cpu'}), amp={self.amp}, torch {env['torch']}, "
             f"python {env['python']}",
             f"  model {cfg.model.name}: d_model={cfg.model.d_model} (n_qubits={cfg.model.n_qubits}), "
-            f"layers={cfg.model.n_layers}, heads={cfg.model.n_heads}, dropout={cfg.model.dropout:g}, "
-            f"{cfg.model.activation}{', tied head' if cfg.model.tie_embeddings else ''}, "
+            f"layers={cfg.model.n_layers}, heads={cfg.model.n_heads}, MLP {self.mlp_hidden}, "
+            f"dropout={cfg.model.dropout:g}, {cfg.model.activation}{', tied head' if tied else ''}, "
             f"{count_real_params(self.model):,} real parameters",
+            f"  {attention_summary(cfg.model)}",
             f"  data {cfg.data.name}/{cfg.data.format}/{cfg.data.fmt}{layout}, vocab {len(data.tokenizer)}: "
             f"train {len(data.train)} (hops "
             f"{hops_label(data.train.records)}, subset={cfg.data.train_subset}), eval on {t.eval_split} "
@@ -519,6 +540,22 @@ class Trainer:
                      f"{self.bad_evals}/{t.patience})")
         return text + (f" | {per_epoch:.1f} s/epoch -> {t.max_epochs}-epoch run "
                        f"~{format_minutes(per_epoch * t.max_epochs / 60)}, <= {format_minutes(left)} left")
+
+
+def mlp_width(model: nn.Module) -> int | None:
+    """The MLP hidden width of a skeleton model (resolved, e.g. for A5), or None."""
+    blocks = getattr(model, "blocks", None)
+    return blocks[0].mlp.fc.out_features if blocks and hasattr(blocks[0], "mlp") else None
+
+
+def diag_summary(diag: dict[str, float]) -> str:
+    """A short suffix for the epoch line: sharpness range and mean attention entropy."""
+    if not diag:
+        return ""
+    lo = min(v for k, v in diag.items() if k.endswith("_beta_min"))
+    hi = max(v for k, v in diag.items() if k.endswith("_beta_max"))
+    entropy = [v for k, v in diag.items() if k.endswith("_entropy")]
+    return f" | beta {lo:.2f}-{hi:.2f}, attn entropy {sum(entropy) / len(entropy):.2f}"
 
 
 def evaluate_block(model: nn.Module, dataset: ProsQADataset, name: str, cfg: Config,

@@ -33,6 +33,20 @@ model:
   activation: gelu      # gelu (exact) | gelu_tanh (GPT-2's approximation)
   circuit_layers: 4     # 1..8, circuit gates only (Phase 3)
   think_steps: 0        # 0 | 2 | 4 | 8 (Phase 3); must be 0 for softmax_gpt
+  # Interference attention (quantum_gpt, CLAUDE.md section 6); defaults = Q1-circuit.
+  # softmax_gpt ignores all of these except early_collapse (A7c).
+  encoding: linear      # linear (amendment A-1) | polar (as first specified)
+  gate_type: circuit    # circuit | dense (Q1-dense)
+  readout: pauli        # pauli (Z_i, Z_iZ_j, ||psi||^2 per head) | reim
+  pauli_order: 2        # 2 | full (all Z-strings; diagnostic)
+  norm: born            # born | softmax (A3)
+  coeff_phase: true     # false: A1, coefficients |a|
+  mixing: coherent      # coherent | incoherent (A8: a mixture, no interference)
+  early_collapse: false # A7 / A7c: top-1 collapse per head after every layer
+  use_unitary: true     # false: A2 (dense gates only)
+  use_phase: true       # false: real encoding (not in the experiment matrix)
+  born_head: false      # the softmax baseline's head for every model (decision D2); true: Born head (P3)
+  match_params_to: null # quantum_gpt: MLP width matched to Q1-circuit (A5, A7c)
 
 train:
   lr: 3.0e-4

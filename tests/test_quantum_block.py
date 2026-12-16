@@ -121,7 +121,8 @@ def test_flag_ablations_have_identical_parameter_counts(name: str) -> None:
 
 @pytest.mark.xfail(
     strict=True,
-    reason="A4 head not matched yet: Linear(d,2d)->Linear(2d,V) arrives in Phase 3 (CLAUDE.md §6)",
+    reason="A4 superseded by decision D2 (CLAUDE.md §6, §7): every model has the softmax head; "
+           "a Born-head variant's matching is designed only if it is run",
 )
 def test_born_head_ablation_is_parameter_matched() -> None:
     reference = count_real_params(build())

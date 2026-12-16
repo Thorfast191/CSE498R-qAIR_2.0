@@ -22,13 +22,16 @@ from qair.utils.params import count_real_params
 COMPARED = ("step", "epoch", "loss", "lr", "grad_norm")  # timing columns naturally differ
 
 
-def tiny_cfg(fake_cfg: Config, root: Path, **train_kw) -> Config:
-    """A 2-layer, d_model=16 softmax GPT on the 4 fake training problems: batch 2, so
-    2 steps per epoch, 4 epochs = 8 steps, evaluating on valid after every epoch."""
+def tiny_cfg(fake_cfg: Config, root: Path, model: dict | None = None, **train_kw) -> Config:
+    """A 2-layer, d_model=16 softmax GPT (or, through `model`, any model settings) on the 4
+    fake training problems: batch 2, so 2 steps per epoch, 4 epochs = 8 steps, evaluating
+    on valid after every epoch."""
     cfg = copy.deepcopy(fake_cfg)
     cfg.exp_id = "tiny"
     cfg.paths.root = str(root)
     cfg.model.n_qubits, cfg.model.n_heads, cfg.model.n_layers = 3, 2, 2
+    for key, value in (model or {}).items():
+        setattr(cfg.model, key, value)
     t = cfg.train
     t.batch_size, t.max_epochs, t.warmup_steps, t.lr, t.log_every, t.patience = 2, 4, 2, 1e-2, 1, "off"
     for key, value in train_kw.items():
@@ -210,3 +213,52 @@ def test_target_accuracy_stops_the_smoke_style_run(fake_cfg, tmp_path) -> None:
     record = train(cfg, quiet=True)
     assert record["status"] == "target_reached" and record["epochs"] == 1
     assert set(record["metrics"]) == {"train", "test"}
+
+
+@pytest.mark.parametrize("model", [
+    dict(name="quantum_gpt", dropout=0.1),                          # Q1-circuit, coefficient dropout on
+    dict(name="quantum_gpt", mixing="incoherent", dropout=0.1),    # A8
+    dict(name="softmax_gpt", early_collapse=True, match_params_to="quantum_gpt"),   # A7c
+], ids=["Q1-circuit", "A8", "A7c"])
+def test_phase3_models_resume_bit_identically(fake_cfg, tmp_path, model) -> None:
+    """Exact resume for the Phase 3 models, mid-epoch, including the RNG of the coefficient
+    dropout and the per-epoch attention diagnostics (which must not consume randomness)."""
+    straight = tiny_cfg(fake_cfg, tmp_path / "a", model)
+    final_a = train(straight, quiet=True)
+    train(tiny_cfg(fake_cfg, tmp_path / "b", model, stop_after_steps=3), quiet=True)
+    final_b = train(tiny_cfg(fake_cfg, tmp_path / "b", model), quiet=True)
+    interrupted = tiny_cfg(fake_cfg, tmp_path / "b", model)
+    for name in ("train_log.csv", "attention_log.csv") if model["name"] == "quantum_gpt" else ("train_log.csv",):
+        cols = lambda cfg: [{k: v for k, v in r.items() if not k.endswith("_s")}  # noqa: E731
+                            for r in read_csv(results(cfg) / name)]
+        assert cols(straight) == cols(interrupted) and len(cols(straight)) >= 4, name
+    a, b = checkpoint(straight, "last.pt")["model"], checkpoint(interrupted, "last.pt")["model"]
+    assert all(torch.equal(a[k], b[k]) for k in a)
+    assert final_a["metrics"] == final_b["metrics"]
+
+
+def test_quantum_run_records_its_settings_and_diagnostics(fake_cfg, tmp_path) -> None:
+    cfg = tiny_cfg(fake_cfg, tmp_path, dict(name="quantum_gpt"))
+    record = train(cfg, quiet=True)
+    settings = record["settings"]
+    assert settings["gate_type"] == "circuit" and settings["mixing"] == "coherent"
+    assert settings["born_head"] is False and "tie_embeddings" in settings   # the baselines' head (D2)
+    assert "match_params_to" not in settings
+    diag = read_csv(results(cfg) / "attention_log.csv")
+    assert len(diag) == 4 and {"l0_beta_min", "l1_entropy", "l1_norm2"} <= set(diag[0])
+    softmax = train(tiny_cfg(fake_cfg, tmp_path / "s"), quiet=True)
+    assert "gate_type" not in softmax["settings"] and softmax["settings"]["mlp_hidden"] == 64
+    assert not (results(tiny_cfg(fake_cfg, tmp_path / "s")) / "attention_log.csv").exists()
+
+
+def test_benchmark_times_real_steps_and_writes_no_checkpoint(fake_cfg, tmp_path) -> None:
+    from qair.bench import bench_one, summary
+    from qair.config import save_config
+    cfg = tiny_cfg(fake_cfg, tmp_path, dict(name="quantum_gpt"))
+    path = tmp_path / "q.yaml"
+    save_config(cfg, path)
+    record = bench_one(path, [], steps=2, warmup=1)
+    assert record["finite"] and record["steps_timed"] == 2 and record["micro_batch_size"] == 2
+    assert record["projected_hours"] > 0 and record["run_name"] == cfg.run_name
+    assert not resolve_paths(cfg.paths).run_dir(cfg.run_name).exists()      # nothing written
+    assert "h for 4 epochs" in summary(record)

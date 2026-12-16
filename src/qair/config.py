@@ -41,6 +41,16 @@ N_QUBITS_RANGE = (3, 7)              # d_head = 2**n_qubits
 CIRCUIT_LAYERS_RANGE = (1, 8)
 EVAL_SPLITS = ("valid", "train")     # "train" = the (sub)set being trained on, for smoke runs
 LR_SCHEDULES = ("cosine", "constant")
+# Interference-attention settings (CLAUDE.md section 6; qair.layers.quantum_block).
+GATE_TYPES = ("circuit", "dense")
+ENCODINGS = ("linear", "polar")
+READOUTS = ("pauli", "reim")
+PAULI_ORDERS = (2, "full")
+NORMS = ("born", "softmax")
+MIXINGS = ("coherent", "incoherent")
+MATCH_TARGETS = ("quantum_gpt",)
+QUANTUM_ONLY_SETTINGS = ("encoding", "gate_type", "readout", "pauli_order", "norm", "coeff_phase", "mixing",
+                         "use_unitary", "use_phase", "born_head")
 # Keys left out of the config hash: they never change what is trained (CLAUDE.md §7).
 HASH_EXCLUDE = (
     "seed", "paths", "eval",
@@ -60,13 +70,18 @@ HASH_OMIT_IF_DEFAULT: dict[str, Any] = {
     "train.weight_decay_params": "matrices",
     "model.tie_embeddings": False,
     "model.activation": "gelu",
+    "model.early_collapse": False,
+    "model.match_params_to": None,
 }
 # Model settings a model ignores. They are left out of its run name and config hash, so
 # changing them never starts a new run folder (CLAUDE.md §7). n_qubits is used by every
 # model and is never left out. Models not listed here keep every setting (the safe side:
 # a setting wrongly kept only splits runs, one wrongly dropped would merge them).
 UNUSED_MODEL_SETTINGS: dict[str, tuple[str, ...]] = {
-    "softmax_gpt": ("circuit_layers", "think_steps"),
+    "softmax_gpt": ("circuit_layers", "think_steps", *QUANTUM_ONLY_SETTINGS),
+    # Quantum models are never parameter-matched to another. (With the optional Born head,
+    # born_head=true, tie_embeddings does not apply either: see `unused_model_settings`.)
+    "quantum_gpt": ("match_params_to",),
 }
 
 
@@ -143,7 +158,25 @@ class ModelConfig:
     tie_embeddings: bool = False   # output head = input embedding matrix (no bias), as in GPT-2
     activation: str = "gelu"       # MLP activation: "gelu" (exact) or "gelu_tanh" (GPT-2's)
     circuit_layers: int = 4        # circuit gates only (Phase 3)
-    think_steps: int = 0           # latent think steps K (Phase 3); 0 for the baselines
+    think_steps: int = 0           # latent think steps K (Phase 3b); 0 for the baselines
+    # Interference attention (quantum_gpt; CLAUDE.md section 6). The defaults are the main
+    # model, Q1-circuit. softmax_gpt ignores all of them except early_collapse (A7c).
+    encoding: str = "linear"       # linear: psi = unit(W_r x + i W_i x) (amendment A-1, 2026-12-13) |
+                                   # polar: softplus magnitudes, pi*tanh phases (failed the pre-flight)
+    gate_type: str = "circuit"     # circuit (Q1-circuit) | dense (Q1-dense)
+    readout: str = "pauli"         # pauli (Z_i, Z_iZ_j, ||psi||^2 per head) | reim ([Re, Im], P3)
+    pauli_order: int | str = 2     # 2 | "full" (all 2^n Z-strings; a diagnostic flag)
+    norm: str = "born"             # born | softmax (A3)
+    coeff_phase: bool = True       # false: A1, coefficients |a| (Born(|a|))
+    mixing: str = "coherent"       # coherent (superposition) | incoherent (A8, mixture: no interference)
+    early_collapse: bool = False   # A7 (quantum) / A7c (softmax): top-1 collapse per head, straight-through
+    use_unitary: bool = True       # false: A2 (dense gates only)
+    use_phase: bool = True         # false: real encoding only (kept in code, not in the matrix)
+    born_head: bool = False        # false: the softmax baseline's own head (tied with tie_embeddings), for
+                                   # every model (decision D2, 2026-12-13); true: the Born-rule head (P3)
+    # "quantum_gpt": resize the MLP so the real-DOF count matches Q1-circuit at the same shape
+    # (A5, A7c; qair.models.registry). Needs mlp_hidden: null.
+    match_params_to: str | None = None
 
     @property
     def d_head(self) -> int:
@@ -415,6 +448,7 @@ def validate(cfg: Config) -> None:
                       "quantum-model feature, Phase 3)")
     if m.n_heads < 1 or m.n_layers < 1:
         errors.append("model.n_heads and model.n_layers must be >= 1")
+    errors += _interference_errors(m)
     if isinstance(d.train_subset, str) and d.train_subset != "full":
         errors.append(f"data.train_subset must be 'full' or a positive integer, got {d.train_subset!r}")
     if isinstance(d.train_subset, int) and d.train_subset < 1:
@@ -469,6 +503,55 @@ def validate(cfg: Config) -> None:
         raise ConfigError("invalid settings:\n  - " + "\n  - ".join(errors))
 
 
+def _interference_errors(m: ModelConfig) -> list[str]:
+    """Value checks of the interference-attention settings and of parameter matching."""
+    errors = [f"model.{key} must be one of {allowed}, got {getattr(m, key)!r}"
+              for key, allowed in (("encoding", ENCODINGS), ("gate_type", GATE_TYPES), ("readout", READOUTS),
+                                   ("norm", NORMS),
+                                   ("mixing", MIXINGS), ("pauli_order", PAULI_ORDERS))
+              if getattr(m, key) not in allowed]
+    if m.name == "quantum_gpt":
+        if not m.use_unitary and m.gate_type != "dense":
+            errors.append("model.use_unitary=false needs model.gate_type=dense (circuits are unitary)")
+        if not m.coeff_phase and m.norm != "born":
+            errors.append("model.coeff_phase=false needs model.norm=born (softmax weights are already real)")
+        if m.mixing == "incoherent" and (m.readout != "pauli" or m.early_collapse):
+            errors.append("model.mixing=incoherent needs model.readout=pauli and no early collapse")
+    if m.match_params_to is not None:
+        if m.match_params_to not in MATCH_TARGETS:
+            errors.append(f"model.match_params_to must be one of {MATCH_TARGETS} or null, got {m.match_params_to!r}")
+        if m.name != "softmax_gpt" or m.mlp_hidden is not None:
+            errors.append("model.match_params_to is for softmax_gpt with model.mlp_hidden: null "
+                          "(the width is computed when the model is built)")
+    return errors
+
+
+def attention_summary(m: ModelConfig) -> str:
+    """One line naming the attention block and head of a model config."""
+    if m.name != "quantum_gpt":
+        parts = ["softmax attention"]
+        if m.early_collapse:
+            parts.append("top-1 collapse per head (A7c)")
+        if m.match_params_to:
+            parts.append(f"MLP width matched to {m.match_params_to}'s real parameters")
+        return ", ".join(parts)
+    if m.gate_type == "circuit":
+        gates = f"circuit gates ({m.circuit_layers} layers)"
+    else:
+        gates = "dense unitary gates" if m.use_unitary else "dense non-unitary gates"
+    readout = "[Re, Im] readout" if m.readout == "reim" else (
+        "Pauli readout (Z, ZZ, norm)" if m.pauli_order == 2 else "Pauli readout (all Z-strings)")
+    parts = [f"{m.encoding} encoding", gates, "Born norm" if m.norm == "born" else "softmax norm",
+             "complex coefficients" if m.coeff_phase else "coefficients |a|",
+             "superposition (coherent)" if m.mixing == "coherent" else "mixture (incoherent: no interference)",
+             readout]
+    if m.early_collapse:
+        parts.append("top-1 collapse per head (A7)")
+    parts.append("Born head" if m.born_head else
+                 "softmax head" + (" (tied)" if m.tie_embeddings else ""))
+    return "interference attention: " + ", ".join(parts)
+
+
 def load_config(path: str | Path | None = None, overrides: Iterable[str] = ()) -> Config:
     """Resolve defaults <- YAML file (with `_base_` chain) <- overrides into a validated
     `Config`."""
@@ -492,8 +575,13 @@ def save_config(cfg: Config, path: str | Path) -> None:
 
 
 def unused_model_settings(model: ModelConfig) -> tuple[str, ...]:
-    """The `model.*` settings this model ignores (see `UNUSED_MODEL_SETTINGS`)."""
-    return UNUSED_MODEL_SETTINGS.get(model.name, ())
+    """The `model.*` settings this model ignores (see `UNUSED_MODEL_SETTINGS`). A quantum
+    model with the Born head (born_head=true) also ignores tie_embeddings: the Born head
+    cannot share the real token embedding."""
+    unused = UNUSED_MODEL_SETTINGS.get(model.name, ())
+    if model.name == "quantum_gpt" and model.born_head:
+        unused = ("tie_embeddings", *unused)
+    return unused
 
 
 def config_hash(cfg: Config, exclude: Iterable[str] = HASH_EXCLUDE) -> str:
@@ -568,7 +656,8 @@ def describe(cfg: Config) -> str:
     else:
         what = (f"quantum-inspired model (classically simulated); n={m.n_qubits} qubits per head "
                 f"({m.d_head} amplitudes)")
-    extras = [f"dropout {m.dropout:g}"] + (["tied head"] if m.tie_embeddings else []) + \
+    tied = m.tie_embeddings and "tie_embeddings" not in unused_model_settings(m)
+    extras = [f"dropout {m.dropout:g}"] + (["tied head"] if tied else []) + \
         (["tanh GELU"] if m.activation == "gelu_tanh" else [])
     layout = (", re-laid out every epoch" if d.reshuffle_each_epoch else "") + \
         (", random node ids" if d.relabel_nodes else "")
@@ -576,6 +665,7 @@ def describe(cfg: Config) -> str:
     return "\n".join([
         f"{cfg.exp_id}: {what}",
         f"  width {m.d_model} = {m.n_heads} heads x {m.d_head}, {m.n_layers} layers, {', '.join(extras)}",
+        f"  {attention_summary(m)}",
         f"  lr {t.lr:g} {t.lr_schedule} (warmup {t.warmup_steps}), batch {t.batch_size}, "
         f"betas {tuple(t.betas)}, weight decay {t.weight_decay:g} ({t.weight_decay_params}), grad clip {clip}",
         f"  {t.max_epochs} epochs, patience {t.patience}",

@@ -64,6 +64,14 @@ def test_zhu_experiments_are_offered() -> None:
     assert {"B1", "B2", "B1_zhu", "B2_zhu", "B1_zhu_sym", "B2_zhu_sym"} <= set(experiments_offered())
 
 
+def test_phase3_experiments_and_benchmark_are_offered() -> None:
+    assert {"Q1_circuit", "A5", "A8", "A1", "A7", "A7c", "Q1_dense"} <= set(experiments_offered())
+    (bench,) = [c for c in cells() if c.startswith("#@title 7. (Optional) T4 benchmark")]
+    assert "!python -m qair.bench {CONFIGS}" in bench
+    for name in re.search(r'experiments = "(.*?)"', bench).group(1).split():
+        assert (REPO_ROOT / "configs" / "experiments" / f"{name}.yaml").exists(), name
+
+
 @pytest.mark.parametrize("experiment", experiments_offered())
 def test_form_defaults_reproduce_the_experiment_config(experiment: str) -> None:
     """With every field at its default, the form changes nothing: blank fields keep the

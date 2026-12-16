@@ -1,0 +1,7 @@
+# A7: Q1-circuit with a hard top-1 collapse per head after every layer (renormalised, phase
+# kept, straight-through gradient): "collapse like CoT". Run together with A7c, its
+# classical twin, after Stage 1. Same parameters as Q1-circuit.
+_base_: Q1_circuit.yaml
+exp_id: A7
+model:
+  early_collapse: true

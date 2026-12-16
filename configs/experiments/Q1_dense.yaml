@@ -1,0 +1,6 @@
+# Q1-dense: Q1-circuit with dense unitary gates U = exp(A - A^H) instead of circuits (the
+# upper-bound variant; only the gates differ). Not parameter-matched (about +0.6M).
+_base_: Q1_circuit.yaml
+exp_id: Q1_dense
+model:
+  gate_type: dense

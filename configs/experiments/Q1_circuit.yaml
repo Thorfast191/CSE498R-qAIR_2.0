@@ -1,0 +1,9 @@
+# Q1-circuit, the MAIN MODEL: interference attention with circuit gates, Pauli readout and
+# a Born-rule head, direct answer (no_cot), trained with the validated zhu_sym recipe and
+# data, unchanged (CLAUDE.md section 7). Only the attention block and the head differ from
+# B1_zhu_sym. Not parameter-matched to B1; A5 is matched to it. 3 seeds (seed=0,1,2).
+#   python -m qair.train configs/experiments/Q1_circuit.yaml seed=0 train.max_minutes=170
+_base_: [../base.yaml, ../data/prosqa.yaml, ../model/quantum_gpt.yaml, ../recipes/zhu_sym.yaml]
+exp_id: Q1_circuit
+data:
+  fmt: no_cot

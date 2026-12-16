@@ -116,3 +116,68 @@ def test_settings_cell_explains_settings_through_the_cli() -> None:
     cell = settings_cell()
     assert "!python -m qair.config --brief {ARGS}" in cell
     assert not re.search(r"^\s*(from|import) qair", cell, re.M)
+
+
+# ------------------------------------------------------------------- Stage B calibration (A5)
+def stage_b_cell(number: int) -> str:
+    (cell,) = [c for c in cells() if c.startswith(f"#@title {number}. ")]
+    return cell
+
+
+def calibration_args(run_group: str = "Stage_B_calibration_01", **choices) -> str:
+    """Execute cell 8 as Colab would (shell lines stubbed, form values replaced by `choices`,
+    cell 1's RUN_GROUP given); return the CALIBRATION_ARGS it builds."""
+    lines = []
+    for line in stage_b_cell(8).splitlines():
+        name = line.split("=")[0].strip()
+        if "#@param" in line and name in choices:
+            line = f"{name} = {choices[name]!r}"
+        if line.lstrip().startswith("!"):
+            line = line[: len(line) - len(line.lstrip())] + "pass"
+        lines.append(line)
+    namespace: dict = {"RUN_GROUP": run_group}
+    exec("\n".join(lines), namespace)  # noqa: S102 - our own notebook cell
+    return namespace["CALIBRATION_ARGS"]
+
+
+def test_stage_b_calibration_section_runs_the_kaggle_steps_under_the_run_group() -> None:
+    """Cells 8-12: settings and plan, the GPU smoke run (local disk), the A5 benchmark, the
+    calibration runs and the report, all through `python -m`; nothing is zipped."""
+    assert 'RUN_GROUP = "Zhu_Run_01"  #@param ["Stage_B_calibration_01", ' in stage_b_cell(1)
+    assert re.search(r'^CALIBRATION_SET = \[\]  #@param \{type:"raw"\}$', stage_b_cell(8), re.M)
+    assert re.search(r'^CALIBRATION_TASKS = "t1 t3"  #@param', stage_b_cell(8), re.M)
+    assert "!python -m qair.tasks.calibrate plan {CALIBRATION_ARGS}" in stage_b_cell(8)
+    assert ("!QAIR_ROOT=/content/qair_smoke python -m qair.train configs/experiments/stage_b/smoke_t3.yaml"
+            in stage_b_cell(9))
+    assert ("!python -m qair.bench configs/experiments/stage_b/A5_t3.yaml configs/experiments/stage_b/A5_t1.yaml "
+            "--set seed=900" in stage_b_cell(10))
+    assert stage_b_cell(11).rstrip().endswith("!python -m qair.tasks.calibrate run {CALIBRATION_ARGS}")
+    assert stage_b_cell(12).rstrip().endswith("!python -m qair.tasks.calibrate report {CALIBRATION_ARGS}")
+    source = "\n".join(cells())
+    assert "make_archive" not in source and "QAIR_ROOT=" not in source.replace("QAIR_ROOT=/content/qair_smoke", "")
+    for path in re.findall(r"(configs/\S+\.yaml)", source):
+        if "{" not in path:
+            assert (REPO_ROOT / path).exists(), path
+
+
+def test_stage_b_settings_give_the_twelve_runs_by_default_and_scope_a_recalibration() -> None:
+    import shlex
+
+    from qair.tasks import calibrate
+
+    def planned(args: str) -> list:
+        parsed = calibrate.parser().parse_args(["plan", *shlex.split(args)])
+        return calibrate.plan(parsed.task, parsed.set)
+
+    default = planned(calibration_args())
+    assert len(default) == 12 and {c.data.name for c in default} == {"t1", "t3"}
+    assert [c.run_name for c in default] == [c.run_name for c in calibrate.plan(["t1", "t3"], [])]
+    again = planned(calibration_args(CALIBRATION_TASKS="t3", CALIBRATION_SET=["data.task_knobs={n_extra: 6}"]))
+    assert len(again) == 6 and all(c.data.name == "t3" and c.data.task_knobs == {"n_extra": 6} for c in again)
+    blocked = planned(calibration_args(CALIBRATION_TASKS="t3", CALIBRATION_SET=["data.layout=blocked"]))
+    assert all(c.data.layout == "blocked" for c in blocked)
+
+
+def test_stage_b_settings_refuse_a_prosqa_run_group() -> None:
+    with pytest.raises(ValueError, match="Stage_B_calibration_01"):
+        calibration_args(run_group="Zhu_Run_01")

@@ -20,15 +20,20 @@ The report (means over the 3 seeds, valid split):
   - T1 at that lr: the target is accuracy below 90% at N = 2k (else the knob P goes up, up
     to 64, or T1 is reported as a ceiling control); the heuristics are shown for reference.
   - the seed-to-seed SD (T3: above 3 points raises the main runs to 10 seeds).
+`report` also saves its text next to the runs, as results/calibration_report_<tasks>_<settings>.txt
+under the run root (QAIR_ROOT), so a Drive run group keeps it (`report_path`).
 Nothing here changes a task: the decision is reviewed, then recorded in CLAUDE.md and
 `qair.tasks.frozen`.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import shlex
 import statistics
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +68,14 @@ def command(cfg: Config, task: str, overrides: list[str]) -> str:
     extra = " ".join(f"'{o}'" if " " in o else o for o in overrides)
     return (f"python -m qair.train configs/experiments/stage_b/A5_{task}.yaml data.train_subset={CELLS[task]} "
             f"train.lr={cfg.train.lr:g} seed={cfg.seed} eval.final_splits=[valid] {extra}").rstrip()
+
+
+def report_path(tasks: list[str], overrides: list[str]) -> Path:
+    """Where `report` saves its text: results/ under the run root (QAIR_ROOT), one file per
+    (tasks, settings), "default" or a hash of the --set overrides (they are in the text)."""
+    tag = hashlib.sha1(" ".join(overrides).encode()).hexdigest()[:6] if overrides else "default"
+    results = resolve_paths(run_config(tasks[0], LRS[0], CALIBRATION_SEEDS[0], overrides).paths, create=False).results
+    return results / f"calibration_report_{'_'.join(tasks)}_{tag}.txt"
 
 
 # --------------------------------------------------------------------------------------
@@ -182,18 +195,33 @@ def report(task: str, overrides: list[str]) -> tuple[str, bool | None]:
     return "\n".join(lines + [f"  -> {nxt}"]), passed
 
 
+def parser() -> argparse.ArgumentParser:
+    out = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    out.add_argument("action", choices=("plan", "run", "report"))
+    out.add_argument("--task", nargs="+", default=list(CELLS), choices=list(CELLS))
+    out.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="overrides for every run")
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("action", choices=("plan", "run", "report"))
-    parser.add_argument("--task", nargs="+", default=list(CELLS), choices=list(CELLS))
-    parser.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="overrides for every run")
-    args = parser.parse_args(argv)
+    args = parser().parse_args(argv)
     if args.action == "report":
+        from qair.utils.ckpt import git_info      # local: plan and run need no git call
+        settings = ("--set " + " ".join(shlex.quote(o) for o in args.set)) if args.set else ""
+        git = git_info()
+        texts = [f"qAIR calibration report, {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC, "
+                 f"code {git['commit'][:7]}{' (with local edits)' if git['dirty'] else ''}\n"
+                 f"  python -m qair.tasks.calibrate report --task {' '.join(args.task)} {settings}".rstrip()]
         verdicts = []
         for task in args.task:
             text, verdict = report(task, args.set)
             print(text + "\n", flush=True)
+            texts.append(text)
             verdicts.append(verdict)
+        out = report_path(args.task, args.set)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("\n\n".join(texts) + "\n", encoding="utf-8")
+        print(f"saved: {out}", flush=True)
         return 0 if all(v is True for v in verdicts) else 1
     configs = plan(args.task, args.set)
     for i, cfg in enumerate(configs, 1):

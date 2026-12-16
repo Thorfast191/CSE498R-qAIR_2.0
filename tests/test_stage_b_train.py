@@ -306,6 +306,23 @@ def test_calibration_report_waits_for_every_run_and_checks_suites(small_suites, 
     assert calibrate.report("t1", [])[1] is False
 
 
+def test_calibration_report_is_saved_under_results(small_suites, tmp_path, monkeypatch) -> None:
+    """`report` writes its text next to the runs (a Drive run group keeps it), one file per
+    (tasks, settings)."""
+    monkeypatch.setenv("QAIR_ROOT", str(tmp_path))
+    per = {"8": 0.6, "16": 0.6, "32": 0.6}
+    fake_runs("t1", {3e-4: [per] * 3, 1e-3: [per] * 3})
+    assert calibrate.main(["report", "--task", "t1"]) == 0
+    out = calibrate.report_path(["t1"], [])
+    assert out == tmp_path / "results" / "calibration_report_t1_default.txt"
+    text = out.read_text()
+    assert "calibrate report --task t1" in text and "chosen lr" in text and "-> PASS" in text
+    blocked = calibrate.report_path(["t3"], ["data.layout=blocked"])
+    assert re.fullmatch(r"calibration_report_t3_[0-9a-f]{6}\.txt", blocked.name)
+    assert calibrate.main(["report", "--task", "t3", "--set", "data.layout=blocked"]) == 1   # no runs yet
+    assert "not finished" in blocked.read_text()
+
+
 # ------------------------------------------------------------------------------- Kaggle driver
 def test_kaggle_driver_calls_existing_modules_and_configs() -> None:
     nb = json.loads((REPO / "notebooks" / "kaggle_driver.ipynb").read_text())
@@ -315,3 +332,13 @@ def test_kaggle_driver_calls_existing_modules_and_configs() -> None:
     for path in re.findall(r"(configs/\S+\.yaml)", source):
         assert (REPO / path).exists(), path
     compile(re.sub(r"^\s*!.*$", "", source, flags=re.M), "kaggle_driver", "exec")   # valid Python
+
+
+def test_kaggle_settings_give_the_twelve_calibration_runs() -> None:
+    import shlex
+    nb = json.loads((REPO / "notebooks" / "kaggle_driver.ipynb").read_text())
+    settings = "".join(nb["cells"][1]["source"])
+    namespace: dict = {}
+    exec(settings, namespace)  # noqa: S102 - our own notebook cell
+    parsed = calibrate.parser().parse_args(["plan", *shlex.split(namespace["SET"])])
+    assert namespace["CALIBRATION_SET"] == [] and len(calibrate.plan(parsed.task, parsed.set)) == 12

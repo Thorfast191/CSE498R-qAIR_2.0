@@ -166,7 +166,8 @@ qair-v2/
 │   ├── bench_qdevices.py           # PennyLane device benchmark (run on Colab T4)
 │   └── preflight_retrieval.py      # CPU toy: can Born attention learn retrieval? (Phase 3a)
 ├── thesis_assets/tables/           # generated LaTeX tables that go into the thesis
-├── notebooks/{colab_driver,kaggle_driver}.ipynb   # Kaggle: Stage B softmax runs (decision D6)
+├── notebooks/{colab_driver,kaggle_driver}.ipynb   # Colab: ProsQA runs, Stage B calibration (cells 8-12);
+│                                                 # Kaggle: Stage B softmax runs (decision D6)
 └── tests/                          # pytest, CPU only, the whole suite runs in < 60 s
 ```
 

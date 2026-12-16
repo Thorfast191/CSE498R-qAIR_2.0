@@ -11,14 +11,37 @@ steps are held **in superposition** (complex amplitudes) and allowed to **interf
 compatible branches reinforce and contradictory branches cancel, a model can explore several
 reasoning paths in parallel and reason better than sequential CoT at the same size.
 
-**Track A (this repo, main contribution):** train small transformers **from scratch** on
-ProsQA, replacing softmax attention with **interference attention**:
+**Track A (this repo, main contribution):** train small transformers **from scratch** (on
+our own synthetic hypothesis suite, Stage B, then on ProsQA, Stage C), replacing softmax
+attention with **interference attention**:
 complex states, learned unitary rotations (main model: parameterised **circuit** gates;
 dense unitaries as an upper-bound variant), Born-rule normalisation in place of softmax,
 complex value mixing so phases can cancel, and Pauli expectations (soft measurements) read
 back into the residual stream. The output head is the baselines' own softmax head (decision
 D2, 2026-12-13: the Born-rule output head failed the retrieval pre-flight, section 12), so
 the quantum and classical models differ in the attention only.
+
+**Hypothesis, re-framed 2026-12-16** (pre-registered in section 7, "Stage B"). Two parts:
+1. *Superposition* (motivation, from Coconut and Zhu et al.): a continuous state can hold
+   several candidate answers or search frontiers at once. Cited, not claimed as ours.
+2. *Interference* (the contribution): with complex amplitudes, evidence against a
+   candidate can arrive with the opposite phase of the evidence for it, so contradicting
+   evidence cancels that candidate before the single deferred collapse.
+
+The claim is about **inductive bias** (what is learned, from how much data, and how), not
+expressivity: a softmax transformer can also subtract, through signed values. Four lines
+of evidence, each with a pre-registered test:
+- *Advantage:* Q1 beats the parameter-matched softmax model A5 on tasks that need
+  elimination.
+- *Causality:* A8, the same model without interference, loses that advantage.
+- *Mechanism:* cancellation is visible inside Q1 (the cancellation index rises with the
+  amount to eliminate; partial decoherence at inference costs more where elimination is
+  needed).
+- *Dose-response:* the advantage grows with the amount of evidence to cancel.
+
+Tasks where interference should not help (retrieval, composition) are controls with a
+predicted equivalence. ProsQA alone cannot separate these (section 12, B1_zhu_sym), so it
+is external validation, run last.
 
 **Core claim: deferred measurement.** CoT collapses to one discrete token after every
 step. Our model keeps only *soft* measurements (expectation values) inside the network and
@@ -35,6 +58,10 @@ measurement is what matters.
 - Rizvi-Martel et al., 2026, "Illusion of Superposition": COCONUT scores about the same on
   ProsQA without latent feedback. **This is the critique the experiments must answer.**
   Gains have to be traceable to interference, not to extra parameters or fine-tuning.
+- Differential Transformer (Ye et al., 2024): classical subtractive attention (the
+  difference of two softmax maps). A parameter-matched DiffAttn model is an exploratory
+  Stage B control: if it matches Q1, the claim narrows from phase interference to
+  cancellation in general.
 
 ## 2. Honesty rules for code, comments, logs and generated text
 
@@ -406,7 +433,10 @@ Resolved decisions (2026-12-08):
   attention modules and heads initialise themselves; quantum-specific parameters (phase
   layer, circuit angles, sharpness β) keep their own initialisation in Phase 3.
 
-## 7. Experiment matrix (all on ProsQA, 3 seeds each)
+## 7. Experiment matrix
+
+Order since 2026-12-16: **Stage B**, the synthetic hypothesis suite (pre-registered below),
+then **Stage C**, ProsQA (the table and analysis that follow; 3 seeds each).
 
 | ID | Model | Notes | Matched to | Priority |
 |----|-------|-------|------------|----------|
@@ -414,7 +444,7 @@ Resolved decisions (2026-12-08):
 | B1 | softmax GPT, `no_cot` | direct-answer baseline (original recipe; memorised, see section 12) | | P1 |
 | B1_zhu | softmax GPT, `no_cot`, Zhu et al. recipe (`configs/recipes/zhu.yaml`) | recipe check: can a baseline learn ProsQA from scratch at all? | | P1 |
 | B2_zhu | softmax GPT, `cot`, Zhu et al. recipe | recipe check with explicit CoT | | P1 |
-| B1_zhu_sym | softmax GPT, `no_cot`, symbolic encoding, Zhu et al. recipe as their code runs it (`configs/recipes/zhu_sym.yaml`) | **the validated baseline** (2026-12-12): reaches the paper's accuracy level, but is at chance where the fewer-parents rule is wrong (section 12) | | P1 |
+| B1_zhu_sym | softmax GPT, `no_cot`, symbolic encoding, Zhu et al. recipe as their code runs it (`configs/recipes/zhu_sym.yaml`) | **the official baseline** (3 seeds, 2026-12-16): test 3-4 67.7 ± 3.3%, close to but below the paper's ~75%; 43.5 ± 7.4% where the fewer-parents rule is wrong (section 12) | | P1 |
 | B2_zhu_sym | softmax GPT, `cot` (shortest path of node ids), symbolic, `zhu_sym` recipe | the same with explicit CoT | | P1 |
 | A5 | **parameter-matched classical**: softmax GPT with only the MLP hidden width resized (wider or narrower, as needed) to Q1-circuit's real-DOF count | **the key control** | Q1-circuit | P1 |
 | A8 | Q1-circuit with `mixing=incoherent`: a classical mixture of the values instead of a superposition (all cross terms dropped) | **does interference itself help?** The mechanism control; Stage 1 | Q1-circuit (exact) | P1 |
@@ -447,7 +477,172 @@ A5 and A7c set `model.match_params_to: quantum_gpt`: their MLP width is computed
 model is built, against Q1-circuit at the same shape (n_qubits, heads, layers, vocab), so it
 stays matched at any n_qubits.
 
-### Pre-registered analysis (decided 2026-12-12, before the first Q1 run)
+### Stage B: synthetic hypothesis suite (pre-registered 2026-12-16, before any Q1 run on it)
+
+Scope: the minimum path is **T1 + T3**. T4 (multi-path graphs with dead ends) follows if
+time allows; T2 (two-hop composition, a control) comes last. T4 and T2 get their specs and
+predictions added here before they are built. Every task that is built is reported.
+
+Common setup (every task, every model):
+- **Generator** `qair.tasks` (our own code). A solver checks that every problem has
+  exactly one correct candidate. The generator version and its seeds are hashed into the
+  cache name. It is frozen after calibration and never changed after a Q1 run.
+- **Symbols:** a pool of 64 symbol tokens. Each problem draws distinct random symbols for
+  its entities, properties and candidates, so no symbol has a fixed role. The relation
+  tokens are fixed.
+- **Input, one fact per position** (decision D3):
+  - A position's embedding is E_s[s] + E_r[r] + E_o[o] plus a learned position. The three
+    tables are over one vocabulary, so (a r b) ≠ (b r a).
+  - Other items use the same three slots: query (e, QUERY, ·), candidate (c, CAND, ·),
+    answer (·, ANS, ·), start (·, BOS, ·).
+  - The same input layer for every model (shared skeleton). The head is tied to E_s.
+  - Robustness check (descriptive): the token format `s r o |`.
+- **Layout:** start, the facts in random order, the query, K candidates in random order,
+  answer. The answer symbol is predicted at the answer position, with NLL over the
+  vocabulary at that one position. Fixed sequence length within a task.
+- **Metric:** K-candidate restricted collapse (section 5's collapse with K candidates):
+  p renormalised over the K candidates at the answer position, then argmax.
+- **Splits:**
+  - training sets of N ∈ {2k, 8k, 32k} problems, nested (2k ⊂ 8k ⊂ 32k);
+  - the problems are fixed; the fact order and candidate order are re-drawn every epoch,
+    as a pure function of (seed, epoch, example);
+  - valid 2k (best checkpoint, early stopping), test as given per task, OOD sets
+    descriptive;
+  - every split from its own generator seeds, deduplicated across splits by a canonical
+    hash (structure up to symbol renaming and order).
+- **Models** (4 layers, 4 heads × 32, n_qubits 5, d_model 128): Q1-circuit (section 6:
+  A-1 encoding, circuit gates, Pauli readout, the softmax head), A5 (MLP width matched,
+  ±1% real DOF) and A8 (exact).
+- **T3 extras** (exploratory, not in the Holm family), at N = 8k with 5 seeds each:
+  - A1, A7 and A7c (as in the ProsQA matrix below);
+  - B: softmax at the default MLP width (unmatched);
+  - **DiffAttn** (decision D4), Differential attention (Ye et al., 2024):
+    - each head attends with softmax(Q₁K₁ᵀ/√d) − λ·softmax(Q₂K₂ᵀ/√d) over V;
+    - λ is re-parameterised and the per-head normalisation is scaled by (1 − λ_init), as
+      in the paper;
+    - the paper's layout: half as many heads, each with two 32-dimensional query/key
+      halves and a 64-dimensional value;
+    - MLP width matched to Q1 (±1% real DOF, tested).
+
+    It is the classical cancellation control: if it matches Q1 on T3, the claim narrows
+    from phase interference to cancellation in general.
+- **Recipe**, the same for every model:
+  - AdamW betas (0.9, 0.999), weight decay 0.01 on all parameters, dropout 0.1, tied
+    head, tanh GELU, batch 64;
+  - constant lr, chosen from {3e-4, 1e-3} on A5 only (calibration seeds);
+  - at most 20k steps, evaluation every 500 steps, patience 10, best checkpoint on valid
+    accuracy.
+- **Seeds:** 5 per (model, task, N) cell, from seed 0. Raised to 10 for T3 if A5's
+  seed-to-seed SD at N = 8k (calibration) exceeds 3 points. Calibration seeds (900-902)
+  are never reused.
+
+Before any run:
+- **Shortcut audit** (per task, reported), each on valid. The listed heuristics, a
+  per-candidate logistic regression on surface features (mentions per relation, fact
+  counts of linked properties, positions) and a 1-layer softmax model must stay within 3
+  points of their stated floors. If not, the generator is fixed before calibration.
+- **Calibration** (A5 only). For T3, A5's valid accuracy at N = 8k must lie between
+  chance + 20 points and 90%; only T3's knob may change. T1 aims for A5 below 90% at
+  N = 2k; if no P ≤ 64 achieves it, T1 is reported as a ceiling control. Then the
+  generators are frozen and their hash recorded here.
+
+**T1, retrieval (control).**
+- Facts (k HAS v): P per problem, with distinct keys and distinct values.
+- P ∈ {8, 16, 32}, in equal shares, in every split.
+- The query is one of the keys. K = 4 candidates: the answer and the values of 3 other
+  facts in the problem.
+- Chance 25%; every candidate appears exactly once.
+- Test 5k (equal over P). OOD (descriptive): P = 64, 2k problems. Knob: P.
+
+**T3, elimination (the main task).**
+- Roles:
+  - the queried entity e and 2 distractor entities;
+  - 3 held properties (e HAS p) and 3 distractor properties (each held by one distractor
+    entity), so every property has exactly one holder.
+- Relations HAS, FITS, EXCLUDES. K = 6 candidates.
+- Every candidate has exactly one FITS fact and one EXCLUDES fact, so mention counts carry
+  no signal. 18 facts per problem.
+- Status of each candidate, by which properties its FITS and EXCLUDES facts come from:
+
+  | candidates | FITS from | EXCLUDES from | evidence |
+  |---|---|---|---|
+  | the answer | a held property | a distractor property | supported |
+  | **d decoys** | a held property | another held property | supported, then **cancelled** |
+  | 2 unsupported | a distractor property | a distractor property | none |
+  | 3 − d excluded-only | a distractor property | a held property | against |
+
+- **Dose d ∈ {0, 1, 2, 3}**, in equal shares in every split, at a fixed length.
+- Floors per d:
+  - random: 16.7%;
+  - positive evidence only (supported by a held property): 1/(1+d) = 100 / 50 / 33 / 25%;
+  - negative evidence only (not excluded by a held property): 33% at every d.
+
+  At d = 0 no elimination is needed (the control condition); at d ≥ 1 both kinds of
+  evidence are.
+- Test 10k (2.5k per d). OOD (descriptive): K = 8, d up to 5.
+- Knob: m extra irrelevant facts about non-candidate symbols (half from held properties,
+  half from distractor properties).
+
+Predictions. P1-P5 form one Holm family (α = 0.05); C1 is a separate equivalence test.
+
+| ID | Prediction | Primary statistic | Supported if | Refuted if |
+|---|---|---|---|---|
+| C1 | T1: Q1 ≈ A5 (control) | final test accuracy at N = 32k, Q1 − A5 | the 90% CI lies within ±5 points (TOST) | it doesn't. Gate: if Q1 trails A5 by more than 10 points, stop and report before T3 |
+| P1 | T3 advantage: Q1 > A5 | final test accuracy on d ≥ 1 at N = 8k, Q1 − A5 | the 95% CI is above 0 | the CI includes 0 or is below it |
+| P2 | T3 causality: Q1 > A8 | the same, Q1 − A8 | the 95% CI is above 0 | the CI includes 0 or is below it |
+| P3 | specificity: the gap is larger where elimination is needed | gap(Q1 − A5) at d = 3 minus at d = 0, N = 8k | the 95% CI is above 0, on accuracy and on log-odds | either CI includes 0. Not testable (and not counted as support) if A5 exceeds 95% at d = 0 |
+| P4 | dose-response | OLS slope of gap(Q1 − A5) over d = 0..3, N = 8k | the 95% CI is above 0 | the CI includes 0 or is below it |
+| P5 | mechanism (Q1, N = 8k) | (a) slope over d of the cancellation index; (b) the accuracy cost of partial decoherence (λ = 0.5) at d = 3 minus at d = 0 | both 95% CIs are above 0 | either CI includes 0 or is below it |
+
+- Why final accuracy, and why these N:
+  - Learning-curve areas (over log N) are reported for every model and task, but only
+    descriptively. The CPU pre-flight showed Q1 learning retrieval more slowly than
+    softmax (section 12).
+  - C1 asks whether Q1 can retrieve at all, so it is tested at the largest N.
+  - P1-P5 ask about an advantage, so they are tested at the calibration point (N = 8k),
+    where A5 is between floor and ceiling; at 32k both could be at ceiling.
+- P5 definitions:
+  - Cancellation index: §9's definition, 1 − ‖Σ_j c_ij v_j‖ / Σ_j |c_ij|‖v_j‖, at the
+    answer position, averaged over heads and layers.
+  - Partial decoherence: every layer reads out λ·(coherent) + (1 − λ)·(incoherent)
+    features (A8's readout), at evaluation only.
+  - The curve over λ ∈ {0, 0.25, 0.5, 0.75, 1} is descriptive.
+- Statistics:
+  - The unit is a training seed.
+  - Paired bootstrap: problems are resampled with replacement within each dose stratum
+    (one draw shared by all models); seeds are resampled per model. 10,000 resamples,
+    percentile intervals.
+  - Seed-to-seed SD is reported. At 5 seeds with SD 3 points, the detectable difference
+    is about 5 points.
+  - Every run started is reported; no seed is dropped. No model is tuned: the lr chosen
+    on A5 applies to all.
+  - Effect sizes with their intervals are reported whatever the outcome.
+- Exploratory, reported descriptively: the extras (A1, A7 vs A7c, B, DiffAttn), the OOD
+  sets, the token format, and the learning curves (including whether the gap shrinks
+  with N).
+
+Runs (minimum path):
+
+| block | models | N | seeds | runs |
+|---|---|---|---|---|
+| T1 | Q1, A5, A8 | 2k, 8k, 32k | 5 | 45 |
+| T3 | Q1, A5, A8 | 2k, 8k, 32k | 5 (10 if A5's SD > 3) | 45 (90) |
+| T3 extras | A1, A7, A7c, B, DiffAttn | 8k | 5 | 25 |
+| token format | Q1, A5, A8 on T1 and T3 | 8k | 5 | 30 |
+| calibration | A5 | 8k (T1: 2k) | 900-902 | about 12-30 |
+
+Softmax runs go to Kaggle (decision D6); quantum runs go to Colab. The per-run time comes
+from `qair.bench` on the synthetic configs, before the runs.
+
+Order:
+1. Build: generators and solver, the slot input, K-candidate evaluation, the analysis
+   code (tested on fake results), DiffAttn, the Kaggle driver.
+2. Shortcut audit, then calibration; freeze the generators.
+3. Benchmark, then T1 (gate), then T3 and its extras, then analysis.
+4. T4 (pre-registered first) if time allows.
+5. Stage C (ProsQA; always runs), then Phase 3b, then T2 if time allows.
+
+### Pre-registered analysis (Stage C, ProsQA; decided 2026-12-12, before the first Q1 run)
 
 What the thesis claims is the **architecture**: interference attention (complex
 superposition, unitary circuit gates, phase interference that can cancel contradicting
@@ -485,9 +680,12 @@ Latent steps are a setting that gives the attention more room to reason, not a n
 
 ### Run stages and compute budget (decided 2026-12-12)
 
+*Updated 2026-12-16:* Stage B (above) now runs before the ProsQA runs below. Its own
+compute comes from `qair.bench` on the synthetic configs. "Stage 1" below is now Stage C.
+
 Within about 200 Colab Pro units (about 100 T4-hours at roughly 2 units per hour; check
 the rate in Colab), items 1-3 always fit:
-1. Now: B1_zhu_sym seeds 1 and 2 (no new code).
+1. B1_zhu_sym seeds 1 and 2: done (2026-12-16, section 12).
 2. **Stage 1:**
    - the T4 benchmark (`python -m qair.bench`);
    - the Q1-circuit seed-0 prototype (the first 50 epochs of the real run, with
@@ -712,6 +910,13 @@ run) and B2_zhu, all unchanged by the 2026-12-11 keys (`data.format`,
      - Q1-pause;
      - A3, A7-int (A4 superseded by decision D2);
      - the Q3 PennyLane head (2 candidate outcomes) plus its classical twin A6.
+   - Stage B (2026-12-16), the synthetic hypothesis suite (section 7):
+     - `qair.tasks` generators and solvers (T1, T3; later T4, T2);
+     - the slot input;
+     - the K-candidate evaluation;
+     - the analysis code;
+     - DiffAttn;
+     - a Kaggle driver.
 4. **Colab:** `notebooks/colab_driver.ipynb`, `make_experiment_matrix.py` (P1/P2/P3 groups),
    `aggregate_results.py`, and a short README section "How to run on Colab".
    `scripts/bench_qdevices.py`, run on a Colab T4: compare `default.qubit` + torch +
@@ -818,7 +1023,7 @@ when an experiment has established it.
     right or tied. Where the rule is wrong, it is at chance. So it has not learned the
     multi-hop reachability that ProsQA asks for. The central Phase 3 question is whether a
     model does better on these rule-wrong problems.
-  - One seed; seeds 1 and 2 are pending. Not yet a reported (3-seed) result.
+  - One seed. Seeds 1 and 2 have since run: see the 2026-12-16 entry for the 3-seed result.
 - **2026-12-13: Q1 as first specified failed the CPU retrieval pre-flight. Two components
   caused it; amendment A-1 replaced one and decision D2 the other.**
   - Pre-flight (`scripts/preflight_retrieval.py`): one-hop recall over 16 (key, value)
@@ -849,5 +1054,37 @@ when an experiment has established it.
   - Consequences: Q1-circuit has 12,650,904 real parameters at the `zhu_sym` shape (A5:
     12,650,786, MLP width 2,437; B1_zhu_sym: 14,602,776) and differs from B1_zhu_sym in the
     attention only (tested). The Born rule remains in the attention normalisation.
+  - Q1 learned retrieval more slowly than softmax. It first reached 90% at step 1750 /
+    2000 / 1750, against softmax's 1500 / 1250 / 1000 (A8: 1500 / 1500 / 1500; A1:
+    1750 / 1500 / 1250). Its CPU time per run was about 3× softmax's (73-76 s vs 25-28 s;
+    the GPU ratio is not yet measured). Cause not established. So Stage B's control C1
+    tests final accuracy at the largest N, and learning-curve areas are descriptive
+    (section 7).
   - Also observed, cause not established: a 2-layer softmax GPT did not learn the
     induction-style form of the task (key and value as separate tokens) at toy scale.
+- **2026-12-16: B1_zhu_sym over 3 seeds, the official baseline. It is close to but below
+  Zhu et al.'s ~75%, and below 50% on the problems where the fewer-parents rule is wrong.**
+  - Runs `B1_zhu_sym_q6_nfull_e300poff_3d7545_s{0,1,2}` (Drive group `Zhu_Run_02`),
+    300 epochs each, best checkpoint on valid accuracy.
+  - All three seeds ran the same training code: git 83f4a86 for seed 0, 731d88c for
+    seeds 1 and 2, with no change to `src/` or `configs/` between the two.
+
+    | block | n | seed 0 | seed 1 | seed 2 | mean ± std |
+    |---|---|---|---|---|---|
+    | valid 3-4 | 257 | 73.9 | 72.4 | 73.5 | 73.3 ± 0.8 |
+    | test 3-4 | 419 | 71.4 | 66.6 | 65.2 | 67.7 ± 3.3 |
+    | test 3-4, rule wrong | 82 | 51.2 | 36.6 | 42.7 | **43.5 ± 7.4** |
+    | test_ood 5-6 | 81 | 72.8 | 72.8 | 65.4 | 70.4 ± 4.3 |
+
+    (Accuracy in %; std is the sample standard deviation over the 3 seeds.)
+  - The fewer-parents rule scores 65.2% on test 3-4. Seeds 1 and 2 score at that level
+    (66.6% and 65.2%).
+  - Test 3-4 accuracy is close to but below the ~75% Zhu et al. report for no-CoT.
+  - Rule-wrong problems: with two candidates, a wrong answer there is the rule's
+    candidate. So the mean of 43.5% means the model picked the rule's wrong candidate on
+    56.5% of these problems: it follows the fewer-parents shortcut even when the rule is
+    wrong.
+    - It is below 50% in the mean; seed 0 is at 51.2%.
+    - The 82 problems are the same in every seed, so whether it is reliably below chance
+      has not been tested.
+  - This is the official baseline for Stage C.

@@ -63,6 +63,7 @@ def build_quantum_gpt(cfg: ModelConfig, vocab_size: int) -> GPT:
         mlp_hidden=cfg.mlp_hidden,
         dropout=cfg.dropout,
         activation=cfg.activation,
+        input_slots=cfg.input_slots,
     )
     if tied:                                   # as in softmax_gpt: one shared matrix, counted once
         model.head.out.weight = model.tok.weight

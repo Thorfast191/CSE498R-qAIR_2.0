@@ -48,7 +48,8 @@ def reference_config(cfg: ModelConfig) -> ModelConfig:
     return dataclasses.replace(ModelConfig(), name=cfg.match_params_to, n_qubits=cfg.n_qubits,
                                n_heads=cfg.n_heads, n_layers=cfg.n_layers, max_len=cfg.max_len,
                                activation=cfg.activation, dropout=cfg.dropout,
-                               tie_embeddings=cfg.tie_embeddings)   # used only with a softmax head
+                               tie_embeddings=cfg.tie_embeddings,   # used only with a softmax head
+                               input_slots=cfg.input_slots)
 
 
 def matched_mlp_hidden(cfg: ModelConfig, vocab_size: int) -> int:

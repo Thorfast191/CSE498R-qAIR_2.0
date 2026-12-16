@@ -146,6 +146,11 @@ qair-v2/
 │   ├── eval.py                 # test-set accuracy + per-difficulty breakdown
 │   ├── report.py               # status, timing and final metrics of one run (read-only)
 │   ├── bench.py                # times real training steps of an experiment (T4 benchmark)
+│   ├── tasks/                  # Stage B synthetic tasks (section 7)
+│   │   ├── core.py             # vocabulary, problems, slot/token encodings, nested splits
+│   │   ├── retrieval.py        # T1
+│   │   ├── elimination.py      # T3 (version 2); elimination_v1.py: the failed version 1
+│   │   └── audit.py            # shortcut audit: python -m qair.tasks.audit TASK
 │   ├── analysis/
 │   │   ├── probe_frontier.py   # Phase 6 mechanism analysis
 │   │   └── interference.py
@@ -499,7 +504,8 @@ Common setup (every task, every model):
   - Robustness check (descriptive): the token format `s r o |`.
 - **Layout:** start, the facts in random order, the query, K candidates in random order,
   answer. The answer symbol is predicted at the answer position, with NLL over the
-  vocabulary at that one position. Fixed sequence length within a task.
+  vocabulary at that one position. Fixed sequence length within a task (T1: within each
+  P, amendment A-6). T3's layout may change once, at calibration (amendment A-5).
 - **Metric:** K-candidate restricted collapse (section 5's collapse with K candidates):
   p renormalised over the K candidates at the answer position, then argmax.
 - **Splits:**
@@ -508,8 +514,8 @@ Common setup (every task, every model):
     as a pure function of (seed, epoch, example);
   - valid 2k (best checkpoint, early stopping), test as given per task, OOD sets
     descriptive;
-  - every split from its own generator seeds, deduplicated across splits by a canonical
-    hash (structure up to symbol renaming and order).
+  - every split from its own generator seeds, deduplicated within and across splits by
+    exact content (the same facts, query and candidates, up to order; amendment A-3).
 - **Models** (4 layers, 4 heads × 32, n_qubits 5, d_model 128): Q1-circuit (section 6:
   A-1 encoding, circuit gates, Pauli readout, the softmax head), A5 (MLP width matched,
   ±1% real DOF) and A8 (exact).
@@ -540,48 +546,98 @@ Before any run:
 - **Shortcut audit** (per task, reported), each on valid. The listed heuristics, a
   per-candidate logistic regression on surface features (mentions per relation, fact
   counts of linked properties, positions) and a 1-layer softmax model must stay within 3
-  points of their stated floors. If not, the generator is fixed before calibration.
-- **Calibration** (A5 only). For T3, A5's valid accuracy at N = 8k must lie between
-  chance + 20 points and 90%; only T3's knob may change. T1 aims for A5 below 90% at
-  N = 2k; if no P ≤ 64 achieves it, T1 is reported as a ceiling control. Then the
-  generators are frozen and their hash recorded here.
+  points of their stated floors (a floor stated as an upper bound: at most 3 points above
+  it). If not, the generator is fixed before calibration. `python -m qair.tasks.audit
+  TASK`; any setting chosen at calibration is re-audited before it is frozen.
+- **Calibration** (A5 only; the criteria of amendment A-5 below). For T3, A5's valid
+  accuracy at N = 8k must lie between chance + 20 points and 90%, and beat the best single
+  heuristic at each d ≥ 1 by 10 points. T1 aims for A5 below 90% at N = 2k; if no P ≤ 64
+  achieves it, T1 is reported as a ceiling control. Then the generators are frozen and
+  their hash recorded here.
 
 **T1, retrieval (control).**
 - Facts (k HAS v): P per problem, with distinct keys and distinct values.
 - P ∈ {8, 16, 32}, in equal shares, in every split.
 - The query is one of the keys. K = 4 candidates: the answer and the values of 3 other
   facts in the problem.
-- Chance 25%; every candidate appears exactly once.
+- Chance 25%; every candidate appears exactly once. The 3 other candidates are drawn so
+  that each has the answer's status as a key (each value is mentioned the same number of
+  times; an audit fix, amendment A-4).
+- Sequence: P + 7 positions (15 / 23 / 39), fixed within each P (amendment A-6).
 - Test 5k (equal over P). OOD (descriptive): P = 64, 2k problems. Knob: P.
 
-**T3, elimination (the main task).**
+**T3, elimination (the main task), version 2** (amendment A-2; `qair.tasks.elimination`).
+Version 1, as pre-registered in commit 3466f7b, failed the shortcut audit (section 12) and
+is kept only as `qair.tasks.elimination_v1`, to reproduce that result.
 - Roles:
   - the queried entity e and 2 distractor entities;
-  - 3 held properties (e HAS p) and 3 distractor properties (each held by one distractor
-    entity), so every property has exactly one holder.
-- Relations HAS, FITS, EXCLUDES. K = 6 candidates.
-- Every candidate has exactly one FITS fact and one EXCLUDES fact, so mention counts carry
-  no signal. 18 facts per problem.
-- Status of each candidate, by which properties its FITS and EXCLUDES facts come from:
+  - K = 8 candidates;
+  - one property per evidence fact ("p FITS c" or "p EXCLUDES c"), each held by exactly
+    one entity ("x HAS p"). A property held by e is a held property; every other property
+    gets a random distractor holder (each distractor entity holds at least one).
+- Relations HAS, FITS, EXCLUDES. Every candidate has exactly one FITS fact and one
+  EXCLUDES fact, and every property carries exactly one evidence fact, so neither mention
+  counts nor property statistics carry a signal. 32 facts per problem (16 HAS, 16
+  evidence) at every d; 43 positions.
+- Status of each candidate, by who holds the properties behind its two facts:
 
-  | candidates | FITS from | EXCLUDES from | evidence |
+  | candidates | FITS property held by | EXCLUDES property held by | evidence |
   |---|---|---|---|
-  | the answer | a held property | a distractor property | supported |
-  | **d decoys** | a held property | another held property | supported, then **cancelled** |
-  | 2 unsupported | a distractor property | a distractor property | none |
-  | 3 − d excluded-only | a distractor property | a held property | against |
+  | the answer | e | a distractor entity | supported |
+  | **d decoys** | e | e | supported, then **cancelled** |
+  | 2 excluded-only | a distractor entity | e | against |
+  | 5 − d unsupported | a distractor entity | a distractor entity | none |
 
 - **Dose d ∈ {0, 1, 2, 3}**, in equal shares in every split, at a fixed length.
-- Floors per d:
-  - random: 16.7%;
+- Floors per d (the audit's binding heuristics):
+  - random, net mentions, mentioned last, ignore holders: 12.5%;
   - positive evidence only (supported by a held property): 1/(1+d) = 100 / 50 / 33 / 25%;
-  - negative evidence only (not excluded by a held property): 33% at every d.
+  - negative evidence only (not excluded by a held property): 1/(6−d) = 17 / 20 / 25 / 33%;
+  - relation-blind count (exactly one of its two facts from a held property, ignoring
+    FITS vs EXCLUDES): 33% at every d;
+  - query-blind "different holders" (its two properties have different holders): at most
+    33% (an upper bound; the value depends on the random holders).
 
-  At d = 0 no elimination is needed (the control condition); at d ≥ 1 both kinds of
-  evidence are.
-- Test 10k (2.5k per d). OOD (descriptive): K = 8, d up to 5.
-- Knob: m extra irrelevant facts about non-candidate symbols (half from held properties,
-  half from distractor properties).
+  At d = 0 no elimination is needed (the control condition; "positive evidence only" is
+  the full solution there); at d ≥ 1 both kinds of evidence are.
+- Test 10k (2.5k per d). OOD (descriptive): K = 10 (2 excluded-only, 7 − d unsupported),
+  d up to 5.
+- Knob: m extra (property, evidence fact) pairs about non-candidate symbols, half held by
+  e and half by distractor entities (m even, at most 18 with 64 symbols; each adds 2
+  facts). The layout alternative of amendment A-5 makes the task easier.
+
+**Amendments** (2026-12-16, after the shortcut audit, before any calibration run and
+before any Q1 run on Stage B; approved 2026-12-16 as items A-E of the audit review.)
+- **A-2 (T3 version 2).** Version 1 (K = 6, 3 held and 3 distractor properties, 18 facts,
+  3 − d excluded-only) failed the audit: several facts shared a property, so the property
+  statistics behind a candidate's facts depended on its status (logistic regression 35.9%,
+  chance 16.7%), and the count of held facts, ignoring FITS vs EXCLUDES, scored 1/(4 − d),
+  100% at d = 3. Equalising per-side fact counts with filler facts (22 facts) left 22.3%.
+  Version 2 (above) passes. Its negative-only floor rises with d, by design.
+- **A-3 (deduplication).** By exact content, not by structure up to renaming: every T1
+  problem with the same P has the same structure, and T3 has only about 10³ structures per
+  dose, so structural deduplication would empty the test sets. What is held out is new
+  symbol bindings; the OOD sets give new structures.
+- **A-4 (audit).** T3's binding heuristics add the relation-blind count and the
+  query-blind "different holders" rule (an upper bound). The surface features add each
+  linked property's FITS share and the candidate's list position. T1's generator fix: the
+  answer was slightly more often also a key than the other candidates ("most mentioned"
+  25.5%); the other candidates now match its key status (25.0%).
+- **A-5 (calibration, T3).** The lr is chosen per task: the one of {3e-4, 1e-3} with the
+  higher mean valid accuracy of A5 over seeds 900-902 at the calibration cell, where the
+  criteria are then checked (means over the 3 seeds, valid):
+  1. overall accuracy between chance + 20 points (32.5%) and 90%;
+  2. at each d ≥ 1, at least 10 points above the best single heuristic at that d (as
+     measured by the audit on valid; with the floors above: 60 / 43.3 / 43.3% at
+     d = 1 / 2 / 3). At d = 0, "positive evidence only" is the full solution, so this
+     criterion does not apply there.
+
+  If criterion 1's lower bound or criterion 2 fails, every model's T3 runs switch to the
+  blocked layout (start, query, the HAS facts, the evidence facts, each block in random
+  order, then the candidates and answer), and A5 is calibrated again. If accuracy exceeds
+  90%, m is raised over {6, 12, 18} until it passes. If no setting passes, stop and report
+  before any Q1 run on T3: nothing else changes without a new amendment.
+- **A-6 (T1 length).** T1's length is set by P, so it is fixed within each P.
 
 Predictions. P1-P5 form one Holm family (α = 0.05); C1 is a separate equivalence test.
 
@@ -911,8 +967,9 @@ run) and B2_zhu, all unchanged by the 2026-12-11 keys (`data.format`,
      - A3, A7-int (A4 superseded by decision D2);
      - the Q3 PennyLane head (2 candidate outcomes) plus its classical twin A6.
    - Stage B (2026-12-16), the synthetic hypothesis suite (section 7):
-     - `qair.tasks` generators and solvers (T1, T3; later T4, T2);
-     - the slot input;
+     - `qair.tasks` generators and solvers (T1, T3; later T4, T2) and the shortcut audit
+       (step 1, done 2026-12-16; amendments A-2 to A-6);
+     - the slot input (done, step 1);
      - the K-candidate evaluation;
      - the analysis code;
      - DiffAttn;
@@ -1088,3 +1145,35 @@ when an experiment has established it.
     - The 82 problems are the same in every seed, so whether it is reliably below chance
       has not been tested.
   - This is the official baseline for Stage C.
+- **2026-12-16: T3 as first pre-registered failed the shortcut audit; version 2 passes
+  (amendments A-2 to A-6, section 7).** No model had been trained on either task, apart
+  from the audit's own 1-layer models.
+  - Audit (`python -m qair.tasks.audit`): every check on the valid split (2,000 problems);
+    the scorers and the 1-layer softmax model (3,000 steps) trained on the 8k training
+    set; a check passes within 3 points of its floor.
+
+    | check (valid accuracy, %) | T1 | T3 v1 | T3 v1, balanced | T3 v2 |
+    |---|---|---|---|---|
+    | chance | 25.0 | 16.7 | 16.7 | 12.5 |
+    | logistic regression, surface features | 25.1 | **35.9** | **22.3** | 12.4 |
+    | MLP, surface features (descriptive) | 24.1 | 38.4 | 29.4 | 11.6 |
+    | 1-layer softmax model | 25.8 | 15.2 | 17.4 | 13.2 |
+    | relation-blind count of held facts, d = 3 | | **100** | **100** | 33.3 |
+    | verdict | pass | fail | fail | pass |
+
+  - T3 v1's logistic regression scored 56.2 / 46.0 / 22.8 / 18.8% at d = 0 / 1 / 2 / 3.
+    Cause (from the design, checked on the feature means by status): several evidence
+    facts shared each property, and a decoy's or unsupported candidate's two facts had to
+    use two different properties on the same side, so the statistics of a candidate's
+    linked properties depended on its status. "Balanced" adds filler facts so each side
+    has equal FITS and EXCLUDES counts (22 facts); it reduced the leak but did not
+    remove it.
+  - The relation-blind count (pick a candidate with exactly one fact from a held
+    property) was not among the pre-registered heuristics. It was found while
+    redesigning: in v1 it scores 1/(4 − d), so the highest dose was solvable without
+    telling FITS from EXCLUDES. Version 2 holds it at 33% at every d.
+  - Every v1 heuristic in the pre-registered list did match its floor, and the 1-layer
+    model stayed at chance: only the surface-feature scorer detected the leak.
+  - T1 passed both before and after a small generator fix (amendment A-4: "most
+    mentioned" 25.5% before, 25.0% after). No problem was duplicated within or across
+    splits in any task.

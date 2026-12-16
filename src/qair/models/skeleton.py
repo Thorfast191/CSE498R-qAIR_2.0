@@ -1,6 +1,8 @@
 """Shared GPT skeleton used by every model (CLAUDE.md section 6).
 
-Token and learned position embeddings, a stack of pre-LayerNorm blocks
+Token and learned position embeddings (optionally three summed token tables, one per
+slot of a (subject, relation, object) item: the Stage B "one fact per position" input),
+a stack of pre-LayerNorm blocks
 (x + attn(LN(x)), then x + MLP(LN(x))), a final LayerNorm and an output head.
 The attention module and the head are plugged in, so the softmax baseline and the
 quantum model differ ONLY in those two parts.
@@ -82,17 +84,25 @@ class GPT(nn.Module):
         mlp_hidden: MLP width; None means 4 * d_model.
         dropout: dropout on embeddings and residual branches (0 by default).
         activation: MLP activation, "gelu" or "gelu_tanh".
+        input_slots: 1 for token ids of shape (B, T); 3 for items of shape (B, T, 3), each
+            (subject, relation, object), embedded as tok[s] + slot_emb[0][r] + slot_emb[1][o]
+            (separate tables, so (a r b) and (b r a) differ). A tied head shares `tok`.
     """
 
     def __init__(self, vocab_size: int, d_model: int, n_layers: int, max_len: int,
                  make_attention: Callable[[int], nn.Module], head: nn.Module,
-                 mlp_hidden: int | None = None, dropout: float = 0.0, activation: str = "gelu") -> None:
+                 mlp_hidden: int | None = None, dropout: float = 0.0, activation: str = "gelu",
+                 input_slots: int = 1) -> None:
         super().__init__()
+        if input_slots not in (1, 3):
+            raise ValueError(f"input_slots must be 1 or 3, got {input_slots}")
         self.vocab_size, self.d_model, self.max_len = vocab_size, d_model, max_len
+        self.input_slots = input_slots
         self.tok = nn.Embedding(vocab_size, d_model)
+        self.slot_emb = nn.ModuleList(nn.Embedding(vocab_size, d_model) for _ in range(input_slots - 1))
         self.pos = nn.Embedding(max_len, d_model)
-        nn.init.normal_(self.tok.weight, mean=0.0, std=INIT_STD)
-        nn.init.normal_(self.pos.weight, mean=0.0, std=INIT_STD)
+        for emb in (self.tok, *self.slot_emb, self.pos):
+            nn.init.normal_(emb.weight, mean=0.0, std=INIT_STD)
         self.drop = nn.Dropout(dropout)
         hidden = mlp_hidden or 4 * d_model
         self.blocks = nn.ModuleList(
@@ -112,7 +122,12 @@ class GPT(nn.Module):
         T = idx.shape[1]
         if T > self.max_len:
             raise ValueError(f"sequence length {T} exceeds max_len {self.max_len}")
-        x = self.drop(self.tok(idx) + self.pos(torch.arange(T, device=idx.device)))
+        if (idx.dim() == 3) != (self.input_slots == 3) or (idx.dim() == 3 and idx.shape[-1] != 3):
+            raise ValueError(f"input of shape {tuple(idx.shape)} does not match input_slots={self.input_slots}")
+        x = self.tok(idx[..., 0] if self.input_slots == 3 else idx)
+        for slot, emb in enumerate(self.slot_emb, start=1):
+            x = x + emb(idx[..., slot])
+        x = self.drop(x + self.pos(torch.arange(T, device=idx.device)))
         for block in self.blocks:
             x = block(x)
         logp = self.head(self.ln_f(x))

@@ -86,13 +86,13 @@ class EvalResult:
 # Building blocks (model independent)
 # --------------------------------------------------------------------------------------
 def restricted_collapse(logp: torch.Tensor, options: torch.Tensor) -> torch.Tensor:
-    """Log-probabilities renormalised over the two candidates.
+    """Log-probabilities renormalised over the candidates (two for ProsQA, K for Stage B).
 
     Args:
-        logp: (N, V) log-probabilities at the concept position.
-        options: (N, 2) candidate token ids, in question order.
+        logp: (N, V) log-probabilities at the concept (answer) position.
+        options: (N, K) candidate token ids, in question order.
     Returns:
-        (N, 2) log-probabilities that sum (in probability) to 1 per row.
+        (N, K) log-probabilities that sum (in probability) to 1 per row.
     """
     return logp.gather(-1, options).float().log_softmax(-1)
 

@@ -72,6 +72,7 @@ HASH_OMIT_IF_DEFAULT: dict[str, Any] = {
     "model.activation": "gelu",
     "model.early_collapse": False,
     "model.match_params_to": None,
+    "model.input_slots": 1,
 }
 # Model settings a model ignores. They are left out of its run name and config hash, so
 # changing them never starts a new run folder (CLAUDE.md §7). n_qubits is used by every
@@ -157,6 +158,8 @@ class ModelConfig:
     dropout: float = 0.0
     tie_embeddings: bool = False   # output head = input embedding matrix (no bias), as in GPT-2
     activation: str = "gelu"       # MLP activation: "gelu" (exact) or "gelu_tanh" (GPT-2's)
+    input_slots: int = 1           # 1: token ids; 3: one (subject, relation, object) item per position
+                                   # (Stage B synthetic tasks, decision D3)
     circuit_layers: int = 4        # circuit gates only (Phase 3)
     think_steps: int = 0           # latent think steps K (Phase 3b); 0 for the baselines
     # Interference attention (quantum_gpt; CLAUDE.md section 6). The defaults are the main
@@ -517,6 +520,8 @@ def _interference_errors(m: ModelConfig) -> list[str]:
             errors.append("model.coeff_phase=false needs model.norm=born (softmax weights are already real)")
         if m.mixing == "incoherent" and (m.readout != "pauli" or m.early_collapse):
             errors.append("model.mixing=incoherent needs model.readout=pauli and no early collapse")
+    if m.input_slots not in (1, 3):
+        errors.append(f"model.input_slots must be 1 or 3, got {m.input_slots!r}")
     if m.match_params_to is not None:
         if m.match_params_to not in MATCH_TARGETS:
             errors.append(f"model.match_params_to must be one of {MATCH_TARGETS} or null, got {m.match_params_to!r}")

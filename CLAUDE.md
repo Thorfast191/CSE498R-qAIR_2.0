@@ -705,6 +705,9 @@ Runs (minimum path):
 
 Softmax runs go to Kaggle (decision D6); quantum runs go to Colab. The per-run time comes
 from `qair.bench` on the synthetic configs, before the runs.
+*Note 2026-12-16:* the A5 calibration runs on Colab Pro instead of Kaggle
+(`notebooks/colab_driver.ipynb`, cells 8-12; run group `Stage_B_calibration_01`). Decision D6
+is unchanged for the later softmax runs.
 
 Order:
 1. Build: generators and solver, the slot input, K-candidate evaluation, the analysis

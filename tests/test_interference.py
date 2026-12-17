@@ -64,7 +64,8 @@ def test_born_normalisation_holds_for_any_sharpness(log_beta: float) -> None:
 def test_sharpness_one_is_the_plain_born_rule() -> None:
     """beta = 1: c_ij = a_ij / sqrt(sum_j |a_ij|^2) (up to eps), the Phase 0 rule."""
     attn = attention(**Q1)
-    a = overlaps(attn, x_input()).masked_fill(~causal(T), 0)
+    a = overlaps(attn, x_input())
+    a = torch.where(a.abs() < 0.05, a + 0.1 * torch.where(a.real >= 0, 1.0, -1.0), a).masked_fill(~causal(T), 0)
     assert (a.abs()[..., causal(T)] ** 2).min() > 1e3 * SHARP_EPS    # eps is negligible here
     c, _ = attn.coefficients(a, causal(T))
     plain = a / (a.abs() ** 2).sum(-1, keepdim=True).sqrt()
@@ -305,3 +306,29 @@ def test_linear_encoding_works_with_every_variant() -> None:
 def test_unknown_encoding_raises() -> None:
     with pytest.raises(ValueError, match="encoding"):
         InterferenceAttention(D, H, **Q1, encoding="sphere")
+
+
+def test_amplitude_dropout_preserves_born_norm_in_training_and_noop_in_eval() -> None:
+    a8 = attention(seed=0, **VARIANTS["A8"], encoding="linear", dropout=0.1).train()
+    a8.record_stats = True
+    x = torch.randn(128, 16, D, generator=torch.Generator().manual_seed(7))
+    with torch.no_grad():
+        a8(x)
+        assert a8.last_stats["norm2"].mean().item() == pytest.approx(1.0, abs=0.03)
+        a8.eval()
+        a8(x)
+        torch.testing.assert_close(a8.last_stats["norm2"], torch.ones(H), atol=1e-5, rtol=0)
+
+    q1_drop = attention(seed=0, **Q1, encoding="linear", dropout=0.1).eval()
+    q1_clean = attention(seed=0, **Q1, encoding="linear", dropout=0.0).eval()
+    q1_drop.load_state_dict(q1_clean.state_dict())
+    with torch.no_grad():
+        torch.testing.assert_close(q1_drop(x[:2]), q1_clean(x[:2]))
+
+
+def test_a3_softmax_norm_finite_gradients_at_zero_overlap() -> None:
+    attn = attention(**VARIANTS["A3"], encoding="linear")
+    a = torch.zeros(1, H, 3, 3, dtype=torch.complex64, requires_grad=True)
+    c, _ = attn.coefficients(a, causal(3))
+    (c * torch.arange(1, 4, dtype=torch.float32)).sum().backward()
+    assert torch.isfinite(c).all() and a.grad is not None and torch.isfinite(a.grad).all()

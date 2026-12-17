@@ -47,6 +47,8 @@ from qair.data.dataset import (IGNORE_INDEX, ProsQADataset, collate, filter_hops
 from qair.data.preprocess import load_or_build
 from qair.data.tokenizer import WordTokenizer
 from qair.eval import PREDICTION_FIELDS, EvalResult, evaluate, format_metrics, strip_nan
+from qair.layers.circuit import CircuitGate
+from qair.layers.quantum_block import InterferenceAttention
 from qair.models.quantum_gpt import attention_stats
 from qair.models.registry import build_model
 from qair.paths import Paths, resolve_paths
@@ -162,13 +164,21 @@ def micro_batches(dataset: ProsQADataset, index: list[int], micro: int) -> Itera
 def param_groups(model: nn.Module, weight_decay: float, which: str = "matrices") -> list[dict[str, Any]]:
     """Weight decay on weight matrices and embeddings (ndim >= 2) only, with no decay on
     biases, LayerNorm parameters or per-head temperatures (`which="matrices"`); or on every
-    parameter (`which="all"`, as torch's AdamW does by default and Zhu et al.'s code does).
-    A tied parameter (shared head/embedding) appears once."""
+    parameter (`which="all"`, as torch's AdamW does by default and Zhu et al.'s code does),
+    except `CircuitGate.angles` and `InterferenceAttention.log_sharpness`, which are always
+    exempted (periodic rotation angles and log-sharpness should not shrink toward 0).
+    `SoftmaxAttention` (`log_temperature`) is left untouched. A tied parameter appears once."""
     if which not in ("matrices", "all"):
         raise ValueError(f"unknown weight-decay parameter set {which!r}")
+    no_decay_ids: set[int] = set()
+    for module in model.modules():
+        if isinstance(module, CircuitGate):
+            no_decay_ids.add(id(module.angles))
+        elif isinstance(module, InterferenceAttention):
+            no_decay_ids.add(id(module.log_sharpness))
     params = [p for p in model.parameters() if p.requires_grad]
-    decay = [p for p in params if which == "all" or p.ndim >= 2]
-    other = [p for p in params if which != "all" and p.ndim < 2]
+    decay = [p for p in params if id(p) not in no_decay_ids and (which == "all" or p.ndim >= 2)]
+    other = [p for p in params if id(p) in no_decay_ids or (which != "all" and p.ndim < 2)]
     return [{"params": decay, "weight_decay": weight_decay}, {"params": other, "weight_decay": 0.0}]
 
 
@@ -359,8 +369,9 @@ class Trainer:
     def attention_diagnostics(self) -> dict[str, float]:
         """Per-layer interference-attention diagnostics on a fixed eval batch (empty for
         softmax models). Eval mode, no dropout: no RNG is used, so resuming stays exact."""
+        pad_id = getattr(getattr(self.data, "tokenizer", None), "pad_id", 0)
         with self.autocast():
-            return attention_stats(self.model, self.diag_ids)
+            return attention_stats(self.model, self.diag_ids, pad_id=pad_id)
 
     def should_stop(self, acc: float) -> str | None:
         t = self.cfg.train

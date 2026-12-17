@@ -16,7 +16,8 @@ Pipeline (per block):
    -> [4] amplitudes         : the resulting complex state
    -> [5] measurement        : soft measurement back to the real residual stream: unnormalised
                                Pauli-Z expectations (Z_i, Z_iZ_j) plus ||psi||^2 per head, or [Re, Im]
-  Final output head collapses with the Born rule: p(y) = |<y|psi>|^2 / sum.
+  Main models use the softmax baseline's head (`born_head=False`, decision D2); `BornHead`
+  collapses with the Born rule p(y) = |<y|psi>|^2 / sum as an optional P3 variant.
 
 Everything is classically simulated with complex tensors: it scales like normal attention
 (no 2^n blow-up), so it is "quantum-inspired", not quantum hardware. "Qubits" means that a
@@ -40,8 +41,8 @@ experiments set every one explicitly through qair.models.quantum_gpt):
                        (Uq, Uk, Uv) put phases back, so a_ij = <q_i|k_j> is still complex.
                        The phase Linear is kept (it gets zero gradient) so the parameter
                        count is unchanged. Not part of the experiment matrix.
-  born_head=False (QuantumGPT only) -> plain Linear output head. The parameter-matched A4
-                       head arrives in Phase 3b.
+  born_head=False (QuantumGPT only) -> softmax baseline's head (default for every model,
+                       decision D2; A4 superseded). `born_head=True` enables `BornHead` (P3).
 
 Parameter counts must use real degrees of freedom (qair.utils.params.count_real_params).
 Every parameter here is stored as a real tensor (complex numbers as separate re/im parts).
@@ -229,6 +230,7 @@ class InterferenceAttention(nn.Module):
             nn.init.normal_(self.measure.weight, mean=0.0, std=out_init_std)
             nn.init.zeros_(self.measure.bias)
         self.record_stats = False                                   # set by qair.models.quantum_gpt
+        self.record_mask: torch.Tensor | None = None                # optional (B, T) non-pad mask
         self.last_stats: dict[str, torch.Tensor] | None = None
 
     def sharpness(self) -> torch.Tensor:
@@ -248,8 +250,12 @@ class InterferenceAttention(nn.Module):
         if self.causal:
             mask = mask.tril()
         c, log_p = self.coefficients(a, mask)
-        if self.training and self.dropout > 0:                      # dropout on the coefficients
-            c = c * F.dropout(torch.ones_like(log_p), self.dropout)
+        if self.training and self.dropout > 0:
+            # Scale surviving amplitudes by 1/sqrt(1-p) so expected Born norm E[sum_j |c_ij|^2] = 1
+            # matches eval for both Q1 (coherent) and A8 (incoherent); distinct j != k cross-terms
+            # scale by (1-p) in expectation (mild training dephasing).
+            drop_mask = F.dropout(torch.ones_like(log_p), self.dropout, training=self.training)
+            c = c * (drop_mask * math.sqrt(1.0 - self.dropout))
 
         if self.mixing == "incoherent":                             # A8: mixture, no cross terms
             populations = incoherent_populations(c, v)
@@ -279,7 +285,7 @@ class InterferenceAttention(nn.Module):
             c = amplitude * (a / torch.sqrt(mag2 + SHARP_EPS))      # phase kept
             norm2 = (c.real ** 2 + c.imag ** 2).sum(-1, keepdim=True)  # 1 up to O(eps / |a|^2)
             return c / torch.sqrt(norm2.clamp_min(1e-12)), log_p
-        s = beta * math.sqrt(self.dh) * a.abs()                     # A3: classical normalisation
+        s = beta * math.sqrt(self.dh) * torch.sqrt(mag2 + SHARP_EPS)  # A3: smooth |a| avoids NaN grad at a = 0
         log_p = torch.log_softmax(s.masked_fill(~mask, float("-inf")), -1)
         return log_p.exp(), log_p
 
@@ -292,20 +298,40 @@ class InterferenceAttention(nn.Module):
     def record(self, log_p: torch.Tensor, populations: torch.Tensor) -> None:
         """Keep per-head diagnostics of this forward pass when `record_stats` is set:
         beta, the mean attention entropy as a fraction of the uniform entropy (positions
-        with at least 2 keys; padding included) and the mean ||out||^2 after mixing (the
-        cancellation signal; 1 for a mixture of unit states)."""
+        with at least 2 keys) and the mean ||out||^2 after mixing (the cancellation signal;
+        1 for a mixture of unit states). When `record_mask` ((B, T) bool) is set, padded
+        positions are excluded from both averages."""
         if not self.record_stats:
             return
         T = log_p.shape[-1]
         p = log_p.exp()
         entropy = -(p * log_p.clamp_min(-1e4)).sum(-1)               # (B,H,T)
+        n2 = populations.sum(-1)                                     # (B,H,T)
+        mask = None if self.record_mask is None else self.record_mask.to(device=log_p.device, dtype=p.dtype)
         if self.causal and T > 1:
             keys = torch.arange(1, T + 1, device=log_p.device, dtype=p.dtype)
-            frac = (entropy[..., 1:] / keys[1:].log()).mean((0, 2))
+            norm_ent = entropy[..., 1:] / keys[1:].log()
+            if mask is None:
+                frac = norm_ent.mean((0, 2))
+            else:
+                m = mask[:, None, 1:]
+                frac = (norm_ent * m).sum((0, 2)) / m.sum((0, 2)).clamp_min(1.0)
+        elif T > 1:
+            norm_ent = entropy / math.log(T)
+            if mask is None:
+                frac = norm_ent.mean((0, 2))
+            else:
+                m = mask[:, None, :]
+                frac = (norm_ent * m).sum((0, 2)) / m.sum((0, 2)).clamp_min(1.0)
         else:
-            frac = (entropy / math.log(T)).mean((0, 2)) if T > 1 else torch.zeros(self.h)
+            frac = torch.zeros(self.h)
+        if mask is None:
+            norm2 = n2.mean((0, 2))
+        else:
+            m_all = mask[:, None, :]
+            norm2 = (n2 * m_all).sum((0, 2)) / m_all.sum((0, 2)).clamp_min(1.0)
         self.last_stats = {"beta": self.sharpness().detach().cpu(), "entropy_frac": frac.cpu(),
-                           "norm2": populations.sum(-1).mean((0, 2)).cpu()}
+                           "norm2": norm2.cpu()}
 
 
 class QuantumBlock(nn.Module):

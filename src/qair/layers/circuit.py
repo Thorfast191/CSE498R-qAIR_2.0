@@ -17,6 +17,8 @@ RZ(p) = diag(exp(-i p/2), exp(i p/2)).
 """
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import nn
 
@@ -86,14 +88,20 @@ class CircuitGate(nn.Module):
 
     Parameters: RY and RZ angles for every head, layer and qubit, stored as one real
     tensor `angles` of shape (n_heads, L, n, 2) (2 * L * n real parameters per head).
-    Initialised small (normal, std `init_std`), so at initialisation every head's U is
-    close to the fixed CNOT-chain permutation C^L, the same for q, k and v.
+    By default (`init_std=None`), angles are drawn independently from Uniform[-pi, pi]
+    so U_q, U_k, U_v start spread across the unitary group instead of locking U_k^H U_q ~ I
+    at step 0 under the shared encoder (and avoiding kinematic trapping at low lr).
+    Passing an explicit `init_std` uses Normal(0, init_std) around C^L for diagnostics.
     """
 
-    def __init__(self, n_heads: int, n_qubits: int, n_layers: int, init_std: float = 0.02) -> None:
+    def __init__(self, n_heads: int, n_qubits: int, n_layers: int, init_std: float | None = None) -> None:
         super().__init__()
         self.n_qubits, self.n_layers = n_qubits, n_layers
-        self.angles = nn.Parameter(torch.randn(n_heads, n_layers, n_qubits, 2) * init_std)
+        if init_std is None:
+            angles = torch.empty(n_heads, n_layers, n_qubits, 2).uniform_(-math.pi, math.pi)
+        else:
+            angles = torch.randn(n_heads, n_layers, n_qubits, 2) * init_std
+        self.angles = nn.Parameter(angles)
         self.register_buffer("inverse_perm", cnot_chain_permutation(n_qubits), persistent=False)
 
     def matrix(self) -> torch.Tensor:

@@ -174,6 +174,32 @@ def test_weight_decay_only_on_matrices_and_embeddings() -> None:
     assert len(decay_ids) + len(no_decay) == len(list(model.parameters()))
 
 
+def test_weight_decay_all_exempts_quantum_angles_and_sharpness() -> None:
+    from qair.config import ModelConfig
+    from qair.layers.circuit import CircuitGate
+    from qair.layers.quantum_block import InterferenceAttention
+
+    model = build_model(ModelConfig(name="quantum_gpt", n_qubits=3, n_heads=2, n_layers=2, max_len=16), 20)
+    decay, other = param_groups(model, 0.01, which="all")
+    decay_ids, no_decay = {id(p) for p in decay["params"]}, {id(p) for p in other["params"]}
+    assert decay["weight_decay"] == 0.01 and other["weight_decay"] == 0.0
+    assert len(decay_ids) + len(no_decay) == len(list(model.parameters()))
+    for module in model.modules():
+        if isinstance(module, CircuitGate):
+            assert id(module.angles) in no_decay
+        elif isinstance(module, InterferenceAttention):
+            assert id(module.log_sharpness) in no_decay
+            assert id(module.encode.re.weight) in decay_ids
+            assert id(module.encode.im.weight) in decay_ids
+            assert id(module.measure.weight) in decay_ids
+    assert id(model.blocks[0].mlp.fc.weight) in decay_ids and id(model.tok.weight) in decay_ids
+
+    s_model = build_model(ModelConfig(name="softmax_gpt", n_qubits=3, n_heads=2, n_layers=2, max_len=16), 20)
+    decay_s, other_s = param_groups(s_model, 0.01, which="all")
+    assert other_s["params"] == []
+    assert id(s_model.blocks[0].attn.log_temperature) in {id(p) for p in decay_s["params"]}
+
+
 def test_ties_in_accuracy_are_broken_by_loss() -> None:
     assert is_better(0.6, 9.0, 0.5, 1.0)
     assert is_better(0.5, 0.9, 0.5, 1.0) and not is_better(0.5, 1.1, 0.5, 1.0)

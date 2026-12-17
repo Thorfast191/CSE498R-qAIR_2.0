@@ -77,9 +77,12 @@ def interference_layers(model: nn.Module) -> list[InterferenceAttention]:
 
 
 @torch.no_grad()
-def attention_stats(model: nn.Module, input_ids: torch.Tensor) -> dict[str, float]:
+def attention_stats(model: nn.Module, input_ids: torch.Tensor, pad_id: int | None = 0) -> dict[str, float]:
     """Per-layer diagnostics of one forward pass in eval mode (no dropout, so no RNG is
     used and resuming stays exact). Empty for models without interference attention.
+
+    When `pad_id` is not None, positions equal to `pad_id` are excluded from the
+    averages (`record_mask`).
 
     Keys per layer l: `l{l}_beta_min`, `l{l}_beta_max` (sharpness over heads),
     `l{l}_entropy` (mean attention entropy as a fraction of uniform, 1 = flat) and
@@ -88,15 +91,20 @@ def attention_stats(model: nn.Module, input_ids: torch.Tensor) -> dict[str, floa
     layers = interference_layers(model)
     if not layers:
         return {}
+    valid_mask = None
+    if pad_id is not None:
+        valid_mask = (input_ids != pad_id).any(-1) if input_ids.dim() == 3 else (input_ids != pad_id)
     was_training = model.training
     model.eval()
     for layer in layers:
         layer.record_stats = True
+        layer.record_mask = valid_mask
     try:
         model(input_ids)
     finally:
         for layer in layers:
             layer.record_stats = False
+            layer.record_mask = None
         model.train(was_training)
     stats: dict[str, float] = {}
     for i, layer in enumerate(layers):

@@ -297,7 +297,7 @@ after Phase 3; items marked *(Phase 3)* are not implemented yet.
      PyTorch. Used by **Q1-circuit, the main model**. A test builds the same circuit in
      PennyLane (`default.qubit`) and checks that `qml.matrix(...)` equals our U to within
      1e-5 (same wire order and gate conventions).
-3. **Interference / "entanglement":** complex overlaps a_ij = ⟨q_i|k_j⟩, causal mask,
+3. **Interference / "entanglement":** complex overlaps a_ij = ⟨k_j|q_i⟩, causal mask,
    learnable per-head **sharpness** β *(Phase 3)*: a ← a·|a|^(β−1), then
    **Born normalisation** Σ_j|a_ij|² = 1 instead of softmax, then complex value mixing
    (phases can cancel). β is initialised to 1 and kept positive. Every attention variant
@@ -1202,3 +1202,4 @@ when an experiment has established it.
   - T1 passed both before and after a small generator fix (amendment A-4: "most
     mentioned" 25.5% before, 25.0% after). No problem was duplicated within or across
     splits in any task.
+- **2026-12-17: Pre-GPU quantum bug fixes (before any Q1 run).** Fixed `CircuitGate` init to `Uniform[-π, π]` (breaking `U_kᴴ U_q ≈ I` symmetry lock), amplitude dropout scaling to `1/√(1−p)` (preserving expected Born norm), weight-decay exemption for `CircuitGate.angles` and `log_sharpness`, padding-masked `attention_stats`, and smooth `A3` `|a|` gradient guard.

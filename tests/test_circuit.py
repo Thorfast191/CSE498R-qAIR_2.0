@@ -6,6 +6,8 @@ conventions. PennyLane is a dev dependency; the test is skipped where it is miss
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 import torch
@@ -98,3 +100,18 @@ def test_gate_parameters_are_real_and_receive_gradients() -> None:
     gate.angles.grad = None
     gate(psi)[..., 0].abs().pow(2).sum().backward()  # a basis population: non-zero gradient
     assert gate.angles.grad.abs().max() > 1e-4
+
+
+def test_circuit_gate_init_spread_deterministic_and_pennylane() -> None:
+    torch.manual_seed(42)
+    Uq, Uk, _ = CircuitGate(4, 4, 4), CircuitGate(4, 4, 4), CircuitGate(4, 4, 4)
+    torch.manual_seed(42)
+    Uq2 = CircuitGate(4, 4, 4)
+    assert torch.equal(Uq.angles, Uq2.angles)
+    assert Uq.angles.min() < -1.0 and Uq.angles.max() > 1.0 and Uq.angles.abs().max() <= math.pi
+    eye = torch.eye(16, dtype=torch.complex64).expand(4, 16, 16)
+    assert (Uk.matrix().conj().transpose(-1, -2) @ Uq.matrix() - eye).abs().max() > 0.5
+    ours = Uq.matrix()[0].detach().numpy()
+    reference = pennylane_matrix(Uq.angles[0, ..., 0].detach().double().numpy(),
+                                 Uq.angles[0, ..., 1].detach().double().numpy())
+    assert np.abs(ours - reference).max() < 1e-5

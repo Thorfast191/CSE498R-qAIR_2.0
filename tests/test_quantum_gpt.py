@@ -139,6 +139,29 @@ def test_attention_stats_use_no_randomness_and_restore_the_mode() -> None:
     assert attention_stats(build_model(tiny(name="softmax_gpt"), VOCAB), idx) == {}
 
 
+def test_attention_stats_ignores_right_padding(model) -> None:
+    idx = torch.randint(1, VOCAB, (2, 10), generator=torch.Generator().manual_seed(3))
+    padded = torch.cat([idx, torch.zeros(2, 6, dtype=torch.long)], dim=1)
+    unpadded_stats = attention_stats(model, idx)
+    padded_stats = attention_stats(model, padded)
+    for k, v in unpadded_stats.items():
+        assert padded_stats[k] == pytest.approx(v, abs=1e-5), k
+    assert all(a.record_mask is None for a in interference_layers(model))
+
+    ragged = idx.clone()
+    ragged[1, 6:] = 0
+    row0 = attention_stats(model, idx[:1])
+    row1 = attention_stats(model, idx[1:2, :6])
+    ragged_stats = attention_stats(model, ragged)
+    for i in range(2):
+        # entropy_frac averages over positions 1..T-1 (9 for row0, 5 for row1)
+        expected_ent = (9 * row0[f"l{i}_entropy"] + 5 * row1[f"l{i}_entropy"]) / 14
+        assert ragged_stats[f"l{i}_entropy"] == pytest.approx(expected_ent, abs=1e-5)
+        # norm2 averages over all real positions (10 for row0, 6 for row1)
+        expected_n2 = (10 * row0[f"l{i}_norm2"] + 6 * row1[f"l{i}_norm2"]) / 16
+        assert ragged_stats[f"l{i}_norm2"] == pytest.approx(expected_n2, abs=1e-5)
+
+
 def test_a7c_collapses_each_softmax_head() -> None:
     torch.manual_seed(0)
     collapsed = build_model(tiny(name="softmax_gpt", early_collapse=True), VOCAB)

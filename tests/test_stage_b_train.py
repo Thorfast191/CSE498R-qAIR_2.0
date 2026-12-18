@@ -328,19 +328,23 @@ def test_kaggle_driver_calls_existing_modules_and_configs() -> None:
     nb = json.loads((REPO / "notebooks" / "kaggle_driver.ipynb").read_text())
     source = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
     modules = set(re.findall(r"python -m (qair[\w.]*)", source))
-    assert modules == {"qair.train", "qair.bench", "qair.tasks.calibrate"}
+    assert {"qair.train", "qair.bench", "qair.tasks.calibrate", "qair.tasks.diagnose",
+            "qair.data.preprocess", "qair.report", "qair.eval", "qair.config"} <= modules
     for path in re.findall(r"(configs/\S+\.yaml)", source):
-        assert (REPO / path).exists(), path
-    compile(re.sub(r"^\s*!.*$", "", source, flags=re.M), "kaggle_driver", "exec")   # valid Python
+        if "{" not in path:
+            assert (REPO / path).exists(), path
+    compile(re.sub(r"^(\s*)!.*$", r"\1pass", source, flags=re.M), "kaggle_driver", "exec")   # valid Python
 
 
 def test_kaggle_settings_give_the_twelve_calibration_runs() -> None:
     import shlex
     nb = json.loads((REPO / "notebooks" / "kaggle_driver.ipynb").read_text())
-    settings = "".join(nb["cells"][1]["source"])
-    namespace: dict = {}
-    exec(settings, namespace)  # noqa: S102 - our own notebook cell
-    parsed = calibrate.parser().parse_args(["plan", *shlex.split(namespace["SET"])])
+    (cal_cell,) = ["".join(c["source"]) for c in nb["cells"]
+                   if c["cell_type"] == "code" and "".join(c["source"]).startswith("# B2. Stage B A5 Calibration")]
+    stubbed = re.sub(r"^(\s*)!.*$", r"\1pass", cal_cell, flags=re.M)
+    namespace: dict = {"RUN_GROUP": "Stage_B_calibration_01"}
+    exec(stubbed, namespace)  # noqa: S102 - our own notebook cell
+    parsed = calibrate.parser().parse_args(["plan", *shlex.split(namespace["CALIBRATION_ARGS"])])
     assert namespace["CALIBRATION_SET"] == [] and len(calibrate.plan(parsed.task, parsed.set)) == 12
 
 

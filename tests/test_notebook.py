@@ -192,3 +192,81 @@ def test_stage_b_diagnosis_cells_run_and_report_the_t1_diagnosis() -> None:
     namespace: dict = {"RUN_GROUP": "Stage_B_diag_01"}
     exec("\n".join(line for line in run.splitlines() if not line.lstrip().startswith("!")), namespace)  # noqa: S102
     assert namespace["DIAG_ARGS"] == "--steps 20000"
+
+
+# ------------------------------------------------------------------- Kaggle GPU T4 driver
+KAGGLE_NOTEBOOK = REPO_ROOT / "notebooks" / "kaggle_driver.ipynb"
+
+
+def kaggle_cells() -> list[str]:
+    nb = json.loads(KAGGLE_NOTEBOOK.read_text(encoding="utf-8"))
+    return ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+
+
+def kaggle_cell(prefix: str) -> str:
+    (cell,) = [c for c in kaggle_cells() if c.startswith(prefix)]
+    return cell
+
+
+def _exec_stubbed(source: str, overrides: dict) -> dict:
+    lines = []
+    for line in source.splitlines():
+        name = line.split("=")[0].strip()
+        if name in overrides and not line.lstrip().startswith(("if ", "for ", "#")):
+            line = f"{name} = {overrides[name]!r}"
+        if line.lstrip().startswith("!"):
+            line = line[: len(line) - len(line.lstrip())] + "pass"
+        lines.append(line)
+    namespace: dict = {}
+    cwd = os.getcwd()
+    try:
+        os.chdir(REPO_ROOT)
+        exec("\n".join(lines), namespace)  # noqa: S102 - our own notebook cell
+    finally:
+        os.chdir(cwd)
+    return namespace
+
+
+def test_kaggle_driver_is_thin_and_every_module_and_config_exists() -> None:
+    source = "\n".join(kaggle_cells())
+    assert not re.search(r"^\s*(from|import) qair", source, re.M)
+    modules = {m for m in re.findall(r"python -m (qair[\w.]*)", source)}
+    expected = {
+        "qair.train", "qair.eval", "qair.report", "qair.bench", "qair.config",
+        "qair.data.preprocess", "qair.tasks.calibrate", "qair.tasks.diagnose",
+    }
+    assert expected <= modules
+    for module in modules:
+        assert importlib.util.find_spec(module) is not None, module
+    for path in re.findall(r"(configs/\S+\.yaml)", source):
+        if "{" not in path:
+            assert (REPO_ROOT / path).exists(), path
+    assert "torch.cuda.is_available()" in kaggle_cell("# 2. Setup")
+    assert "QAIR_ROOT=/tmp/qair_smoke" in kaggle_cell("# B1. Stage B GPU Smoke")
+    assert "QAIR_ROOT=/tmp/qair_smoke" in kaggle_cell("# C1. ProsQA Data Preprocess")
+
+
+def test_kaggle_prosqa_cell_resolves_every_offered_experiment() -> None:
+    cell = kaggle_cell("# C2. ProsQA Run Settings")
+    offered = ast.literal_eval(re.search(r"^PROSQA_OFFERED = (\[.*?\])", cell, re.M).group(1))
+    assert {"B1_zhu_sym", "Q1_circuit", "A5", "A8", "A1", "A7", "A7c", "Q1_dense"} <= set(offered)
+    for exp in offered:
+        ns = _exec_stubbed(cell, {"EXPERIMENT": exp, "SEEDS": [0], "RUN_NOW": False, "MAX_MINUTES": 0})
+        args = ns["RUN_ARGS"]
+        path = REPO_ROOT / args[0]
+        assert path.exists(), exp
+        assert load_config(path, args[1:]) == load_config(path, ["seed=0"]), exp
+
+
+def test_kaggle_stage_b_main_cell_resolves_every_offered_experiment() -> None:
+    cell = kaggle_cell("# B3. Stage B Main Runs")
+    offered = ast.literal_eval(re.search(r"^STAGE_B_EXPERIMENTS = (\[.*?\])", cell, re.M).group(1))
+    assert set(offered) == {"Q1_t1", "Q1_t3", "A5_t1", "A5_t3", "A8_t1", "A8_t3"}
+    for exp in offered:
+        ns = _exec_stubbed(cell, {"STAGE_B_EXP": exp, "STAGE_B_SEEDS": [0], "STAGE_B_SUBSETS": [8000],
+                                 "STAGE_B_MAX_MINUTES": 0, "STAGE_B_RUN": False})
+        args = ns["STAGE_B_JOBS"][0]
+        path = REPO_ROOT / args[0]
+        assert path.exists(), exp
+        cfg = load_config(path, args[1:])
+        assert cfg.exp_id == exp and cfg.data.train_subset == 8000

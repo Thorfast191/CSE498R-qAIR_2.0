@@ -339,13 +339,18 @@ def test_kaggle_driver_calls_existing_modules_and_configs() -> None:
 def test_kaggle_settings_give_the_twelve_calibration_runs() -> None:
     import shlex
     nb = json.loads((REPO / "notebooks" / "kaggle_driver.ipynb").read_text())
-    (cal_cell,) = ["".join(c["source"]) for c in nb["cells"]
-                   if c["cell_type"] == "code" and "".join(c["source"]).startswith("# B2. Stage B A5 Calibration")]
-    stubbed = re.sub(r"^(\s*)!.*$", r"\1pass", cal_cell, flags=re.M)
-    namespace: dict = {"RUN_GROUP": "Stage_B_calibration_01"}
-    exec(stubbed, namespace)  # noqa: S102 - our own notebook cell
+    code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    (control_cell,) = [c for c in code_cells if c.startswith("# 1. Control Panel")]
+    (cal_cell,) = [c for c in code_cells if c.startswith("# B2. Stage B")]
+    calls: list[str] = []
+    namespace: dict = {"run_step": lambda cmd, tag="", **kw: calls.append(cmd)}
+    exec(control_cell, namespace)  # noqa: S102 - our own notebook cell
+    namespace["ACTIVE_SECTION"] = "B"
+    namespace["RUN_GROUP"] = "Stage_B_calibration_01"
+    exec(cal_cell, namespace)  # noqa: S102 - our own notebook cell
     parsed = calibrate.parser().parse_args(["plan", *shlex.split(namespace["CALIBRATION_ARGS"])])
     assert namespace["CALIBRATION_SET"] == [] and len(calibrate.plan(parsed.task, parsed.set)) == 12
+    assert any("python -m qair.tasks.calibrate plan" in c for c in calls)
 
 
 # ------------------------------------------------------------------------- T1 diagnosis (2026-12-17)

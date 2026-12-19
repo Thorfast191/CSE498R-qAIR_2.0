@@ -1,272 +1,421 @@
-"""The Colab driver must stay a thin, working driver: its settings cell builds a valid
-command for every experiment it offers, and every module it calls exists."""
+"""Tests for the unified linear Colab and Kaggle notebook drivers.
+
+Both notebooks must stay thin, self-contained drivers with identical 13-code-cell
+top-to-bottom ordering gated by `ACTIVE_SECTION` in Cell 1.
+"""
 from __future__ import annotations
 
 import ast
 import importlib.util
+import io
 import json
 import os
 import re
+import shlex
+import shutil
+import subprocess
+import sys
+import zipfile
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from qair.config import load_config
 from qair.paths import REPO_ROOT
 
-NOTEBOOK = REPO_ROOT / "notebooks" / "colab_driver.ipynb"
+COLAB_NB = REPO_ROOT / "notebooks" / "colab_driver.ipynb"
+KAGGLE_NB = REPO_ROOT / "notebooks" / "kaggle_driver.ipynb"
+
+EXPECTED_CODE_KEYS = ["1", "2", "3", "A1", "A2", "A3", "B1", "B2", "B3", "B4", "C1", "C2", "C3"]
+EXPECTED_MODULES = {
+    "qair.train",
+    "qair.eval",
+    "qair.report",
+    "qair.bench",
+    "qair.config",
+    "qair.data.preprocess",
+    "qair.tasks.calibrate",
+    "qair.tasks.diagnose",
+}
+EXPECTED_PROSQA = [
+    "B1", "B2", "B1_zhu", "B2_zhu", "B1_zhu_sym", "B2_zhu_sym",
+    "Q1_circuit", "A5", "A8", "A1", "A7", "A7c", "Q1_dense",
+]
 
 
-def cells() -> list[str]:
-    nb = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+def load_code_cells(nb_path: Path) -> list[str]:
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
     return ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
 
 
-def settings_cell() -> str:
-    (cell,) = [c for c in cells() if c.startswith("#@title 3. Run settings")]
-    return cell
+def strip_magics(src: str) -> str:
+    return re.sub(r"^(\s*)[!%].*$", r"\1pass", src, flags=re.M)
 
 
-def run_settings(**choices) -> list[str]:
-    """Execute the settings cell as Colab would (from the repo root, as after cell 1's
-    `%cd`), with shell lines stubbed out and the form values replaced by `choices`;
-    return the RUN_ARGS it builds."""
-    lines = []
-    for line in settings_cell().splitlines():
-        name = line.split("=")[0].strip()
-        if "#@param" in line and name in choices:
-            line = f"{name} = {choices[name]!r}"
-        if line.lstrip().startswith("!"):
-            line = line[: len(line) - len(line.lstrip())] + "pass"
-        lines.append(line)
-    namespace: dict = {}
+def cell_key(src: str) -> str:
+    first = src.splitlines()[0]
+    m = re.match(r"^(?:#@title|#)\s+([ABC][1-4]|[1-3])\.", first)
+    assert m, f"Unexpected cell header: {first!r}"
+    return m.group(1)
+
+
+def cell_map(nb_path: Path) -> dict[str, str]:
+    cells = load_code_cells(nb_path)
+    return {cell_key(c): c for c in cells}
+
+
+def exec_with_control(nb_path: Path, target_keys: list[str], overrides: dict | None = None) -> tuple[dict, list[tuple[str, str, dict]], str]:
+    """Execute Cell 1 + target cells with stubbed `run_step` / save helpers."""
+    cmap = cell_map(nb_path)
+    calls: list[tuple[str, str, dict]] = []
+    saves: list[str] = []
+
+    def fake_run_step(cmd: str, tag: str = "", *, env=None, save: bool = True) -> None:
+        calls.append((cmd, tag, {"env": env, "save": save}))
+
+    ns: dict = {
+        "QAIR_ROOT": str(REPO_ROOT / "_unused_test_root"),
+        "run_step": fake_run_step,
+        "save_checkpoint_state": lambda tag="": saves.append(tag),
+        "export_archive": lambda tag="", *, force=False: saves.append(f"{tag}:{force}"),
+        "rclone_sync": lambda tag="": saves.append(f"rclone:{tag}"),
+        "_saves": saves,
+    }
+    buf = io.StringIO()
     cwd = os.getcwd()
     try:
         os.chdir(REPO_ROOT)
-        exec("\n".join(lines), namespace)  # noqa: S102 - our own notebook cell
+        with redirect_stdout(buf):
+            exec(cmap["1"], ns)  # noqa: S102
+            if overrides:
+                ns.update(overrides)
+            for k in target_keys:
+                exec(cmap[k], ns)  # noqa: S102
     finally:
         os.chdir(cwd)
-    return namespace["RUN_ARGS"]
+    return ns, calls, buf.getvalue()
 
 
-def experiments_offered() -> list[str]:
-    line = next(line for line in settings_cell().splitlines() if line.startswith("experiment ="))
+def offered_prosqa_colab() -> list[str]:
+    line = next(
+        line for line in cell_map(COLAB_NB)["1"].splitlines() if line.startswith("EXPERIMENT =")
+    )
     return ast.literal_eval(re.search(r"#@param (\[.*?\])", line).group(1))
 
 
-def test_default_selection_is_b1_with_default_settings() -> None:
-    args = run_settings(run_now=False)
-    assert args[0] == "configs/experiments/B1.yaml"
-    cfg = load_config(REPO_ROOT / args[0], args[1:])
-    assert cfg.exp_id == "B1" and cfg.run_name.startswith("B1_q6_nfull_e50p10_") and cfg.seed == 0
+# ------------------------------------------------------------------ Structure & thin-driver checks
+@pytest.mark.parametrize("nb_path", [COLAB_NB, KAGGLE_NB], ids=["colab", "kaggle"])
+def test_unified_linear_structure_and_ast(nb_path: Path) -> None:
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    assert [cell_key(c) for c in code_cells] == EXPECTED_CODE_KEYS
+    for idx, src in enumerate(code_cells, 1):
+        ast.parse(strip_magics(src), filename=f"{nb_path.name}:cell_{idx}")
+        assert not re.search(r"^\s*(from|import) qair", src, re.M), f"in-kernel qair import in cell {idx}"
+    # No detached Section D export cell in either notebook.
+    md_text = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "markdown")
+    assert "Section D" not in md_text
 
 
-def test_zhu_experiments_are_offered() -> None:
-    assert {"B1", "B2", "B1_zhu", "B2_zhu", "B1_zhu_sym", "B2_zhu_sym"} <= set(experiments_offered())
-
-
-def test_phase3_experiments_and_benchmark_are_offered() -> None:
-    assert {"Q1_circuit", "A5", "A8", "A1", "A7", "A7c", "Q1_dense"} <= set(experiments_offered())
-    (bench,) = [c for c in cells() if c.startswith("#@title 7. (Optional) T4 benchmark")]
-    assert "!python -m qair.bench {CONFIGS}" in bench
-    for name in re.search(r'experiments = "(.*?)"', bench).group(1).split():
-        assert (REPO_ROOT / "configs" / "experiments" / f"{name}.yaml").exists(), name
-
-
-@pytest.mark.parametrize("experiment", experiments_offered())
-def test_form_defaults_reproduce_the_experiment_config(experiment: str) -> None:
-    """With every field at its default, the form changes nothing: blank fields keep the
-    YAML's values (e.g. B1_zhu's 300 epochs, patience off, 12 heads, 2 layers)."""
-    args = run_settings(experiment=experiment, run_now=False)
-    path = REPO_ROOT / "configs" / "experiments" / f"{experiment}.yaml"
-    assert load_config(path, args[1:]) == load_config(path, ["seed=0"])
-
-
-@pytest.mark.parametrize("experiment", experiments_offered())
-def test_every_offered_experiment_resolves(experiment: str) -> None:
-    args = run_settings(experiment=experiment, run_now=False, train_subset="1000", patience="off",
-                        max_epochs="7", n_layers="3", n_heads="2", max_minutes=30,
-                        extra_overrides="train.micro_batch_size=32")
-    cfg = load_config(REPO_ROOT / args[0], args[1:])
-    assert cfg.exp_id == experiment and cfg.data.train_subset == 1000 and cfg.train.patience == "off"
-    assert cfg.train.max_epochs == 7 and (cfg.model.n_layers, cfg.model.n_heads) == (3, 2)
-    assert cfg.model.d_model == 2 * 64
-    assert cfg.train.max_minutes == 30 and cfg.train.micro_batch_size == 32
-
-
-def test_setup_cell_saves_under_drive_folder_and_run_group() -> None:
-    (setup,) = [c for c in cells() if c.startswith("#@title 1. Setup")]
-    assert re.search(r'^DRIVE_FOLDER = "qAIR_2.0"  #@param', setup, re.M)
-    assert re.search(r"^RUN_GROUP = .*#@param", setup, re.M)
-    assert 'DRIVE_ROOT = f"/content/drive/MyDrive/{DRIVE_FOLDER}/{RUN_GROUP}"' in setup
-    assert "os.makedirs(DRIVE_ROOT, exist_ok=True)" in setup
-    assert 'os.environ["QAIR_ROOT"] = DRIVE_ROOT' in setup
-
-
-def test_every_called_module_exists() -> None:
-    modules = {m for c in cells() for m in re.findall(r"python -m (qair[\w.]*)", c)}
-    assert {"qair.train", "qair.report", "qair.eval", "qair.data.preprocess"} <= modules
+@pytest.mark.parametrize("nb_path", [COLAB_NB, KAGGLE_NB], ids=["colab", "kaggle"])
+def test_every_called_module_and_config_exists(nb_path: Path) -> None:
+    source = "\n".join(load_code_cells(nb_path))
+    modules = set(re.findall(r"python -m (qair[\w.]*)", source))
+    assert EXPECTED_MODULES <= modules
     for module in modules:
         assert importlib.util.find_spec(module) is not None, module
-
-
-def test_settings_cell_explains_settings_through_the_cli() -> None:
-    """The summary runs as `python -m qair.config --brief`, never as an in-kernel import:
-    `pip install -e .` only reaches a running Colab kernel after a restart, and an
-    imported module would go stale after `git pull`."""
-    cell = settings_cell()
-    assert "!python -m qair.config --brief {ARGS}" in cell
-    assert not re.search(r"^\s*(from|import) qair", cell, re.M)
-
-
-# ------------------------------------------------------------------- Stage B calibration (A5)
-def stage_b_cell(number: int) -> str:
-    (cell,) = [c for c in cells() if c.startswith(f"#@title {number}. ")]
-    return cell
-
-
-def calibration_args(run_group: str = "Stage_B_calibration_01", **choices) -> str:
-    """Execute cell 8 as Colab would (shell lines stubbed, form values replaced by `choices`,
-    cell 1's RUN_GROUP given); return the CALIBRATION_ARGS it builds."""
-    lines = []
-    for line in stage_b_cell(8).splitlines():
-        name = line.split("=")[0].strip()
-        if "#@param" in line and name in choices:
-            line = f"{name} = {choices[name]!r}"
-        if line.lstrip().startswith("!"):
-            line = line[: len(line) - len(line.lstrip())] + "pass"
-        lines.append(line)
-    namespace: dict = {"RUN_GROUP": run_group}
-    exec("\n".join(lines), namespace)  # noqa: S102 - our own notebook cell
-    return namespace["CALIBRATION_ARGS"]
-
-
-def test_stage_b_calibration_section_runs_the_kaggle_steps_under_the_run_group() -> None:
-    """Cells 8-12: settings and plan, the GPU smoke run (local disk), the A5 benchmark, the
-    calibration runs and the report, all through `python -m`; nothing is zipped."""
-    assert 'RUN_GROUP = "Zhu_Run_01"  #@param ["Stage_B_calibration_01", ' in stage_b_cell(1)
-    assert re.search(r'^CALIBRATION_SET = \[\]  #@param \{type:"raw"\}$', stage_b_cell(8), re.M)
-    assert re.search(r'^CALIBRATION_TASKS = "t1 t3"  #@param', stage_b_cell(8), re.M)
-    assert "!python -m qair.tasks.calibrate plan {CALIBRATION_ARGS}" in stage_b_cell(8)
-    assert ("!QAIR_ROOT=/content/qair_smoke python -m qair.train configs/experiments/stage_b/smoke_t3.yaml"
-            in stage_b_cell(9))
-    assert ("!python -m qair.bench configs/experiments/stage_b/A5_t3.yaml configs/experiments/stage_b/A5_t1.yaml "
-            "--set seed=900" in stage_b_cell(10))
-    assert stage_b_cell(11).rstrip().endswith("!python -m qair.tasks.calibrate run {CALIBRATION_ARGS}")
-    assert stage_b_cell(12).rstrip().endswith("!python -m qair.tasks.calibrate report {CALIBRATION_ARGS}")
-    source = "\n".join(cells())
-    assert "make_archive" not in source and "QAIR_ROOT=" not in source.replace("QAIR_ROOT=/content/qair_smoke", "")
     for path in re.findall(r"(configs/\S+\.yaml)", source):
         if "{" not in path:
             assert (REPO_ROOT / path).exists(), path
 
 
-def test_stage_b_settings_give_the_twelve_runs_by_default_and_scope_a_recalibration() -> None:
-    import shlex
+@pytest.mark.parametrize("nb_path", [COLAB_NB, KAGGLE_NB], ids=["colab", "kaggle"])
+@pytest.mark.parametrize("active", ["A", "B", "C"])
+def test_active_section_skips_inactive_cells_cleanly(nb_path: Path, active: str) -> None:
+    inactive = [k for k in EXPECTED_CODE_KEYS if k[0] in ("A", "B", "C") and k[0] != active]
+    _, calls, output = exec_with_control(nb_path, inactive, {"ACTIVE_SECTION": active})
+    assert calls == []
+    for k in inactive:
+        assert f"Skipping Cell {k}" in output
 
+
+# ------------------------------------------------------------------ Colab form UI & persistence
+def test_colab_preserves_param_form_and_drive_persistence() -> None:
+    c1 = cell_map(COLAB_NB)["1"]
+    for name in (
+        "ACTIVE_SECTION", "BRANCH", "DRIVE_FOLDER", "RUN_GROUP", "MAX_MINUTES", "STAGE_B_MAX_MINUTES",
+        "DIAG_ONLY", "DIAG_STEPS", "CALIBRATION_TASKS", "CALIBRATION_SET",
+        "EXPERIMENT", "SEEDS", "TRAIN_SUBSET", "MAX_EPOCHS", "PATIENCE",
+        "MODEL_SIZE_N", "N_LAYERS", "N_HEADS", "CIRCUIT_LAYERS", "THINK_STEPS", "EXTRA_OVERRIDES",
+    ):
+        assert re.search(rf"^{name}\s*=.*#@param", c1, re.M), f"missing #@param on {name}"
+    assert set(EXPECTED_PROSQA) <= set(offered_prosqa_colab())
+
+    c2 = cell_map(COLAB_NB)["2"]
+    assert "drive.mount(\"/content/drive\")" in c2
+    assert 'DRIVE_ROOT = f"/content/drive/MyDrive/{DRIVE_FOLDER}/{RUN_GROUP}"' in c2
+    assert 'os.environ["QAIR_ROOT"] = QAIR_ROOT' in c2
+    assert "torch.cuda.is_available()" in c2
+
+    c3 = cell_map(COLAB_NB)["3"]
+    assert "def save_checkpoint_state(" in c3
+    assert "def run_step(" in c3
+    assert "finally:" in c3 and "save_checkpoint_state(tag)" in c3
+
+
+# ------------------------------------------------------------------ Section A (Diagnosis)
+@pytest.mark.parametrize("nb_path", [COLAB_NB, KAGGLE_NB], ids=["colab", "kaggle"])
+def test_section_a_plans_loops_per_condition_and_reports(nb_path: Path) -> None:
+    ns, calls, _ = exec_with_control(
+        nb_path, ["A1", "A2", "A3"], {"ACTIVE_SECTION": "A", "RUN_GROUP": "Stage_B_diag_01"}
+    )
+    assert calls[0][0].startswith("python -m qair.tasks.diagnose plan --steps 20000")
+    run_calls = [c for c in calls if "qair.tasks.diagnose run" in c[0]]
+    assert len(run_calls) == 9
+    for cond, (cmd, tag, _) in zip(ns["ALL_DIAG_CONDITIONS"], run_calls):
+        assert f"--only {cond}" in cmd and tag == f"diag_{cond}"
+    assert calls[-1][0].startswith("python -m qair.tasks.diagnose report --steps 20000")
+    assert any("diag_run_finally" in s for s in ns["_saves"])
+    assert any("section_A_final" in s for s in ns["_saves"])
+
+    with pytest.raises(ValueError, match="Stage_B"):
+        exec_with_control(nb_path, ["A1"], {"ACTIVE_SECTION": "A", "RUN_GROUP": "Zhu_Run_01"})
+
+
+# ------------------------------------------------------------------ Section B (Calibration & Main)
+@pytest.mark.parametrize("nb_path", [COLAB_NB, KAGGLE_NB], ids=["colab", "kaggle"])
+def test_section_b_smoke_bench_calibration_and_main_runs(nb_path: Path) -> None:
     from qair.tasks import calibrate
 
-    def planned(args: str) -> list:
-        parsed = calibrate.parser().parse_args(["plan", *shlex.split(args)])
-        return calibrate.plan(parsed.task, parsed.set)
+    ns, calls, _ = exec_with_control(
+        nb_path,
+        ["B1", "B2", "B3", "B4"],
+        {
+            "ACTIVE_SECTION": "B",
+            "RUN_GROUP": "Stage_B_calibration_01",
+            "RUN_B1_SMOKE_BENCH": True,
+            "RUN_B2_CALIBRATE": True,
+            "RUN_B3_MAIN": True,
+            "STAGE_B_EXPERIMENTS": ["Q1_t1", "Q1_t3", "A5_t1", "A5_t3", "A8_t1", "A8_t3"],
+            "STAGE_B_SEEDS": [0],
+            "STAGE_B_SUBSETS": [8000],
+            "STAGE_B_MAX_MINUTES": 0,
+        },
+    )
+    assert calls[0][0] == "python -m qair.train configs/experiments/stage_b/smoke_t3.yaml"
+    assert calls[0][2]["env"] == {"QAIR_ROOT": "/tmp/qair_smoke"}
+    assert "python -m qair.bench" in calls[1][0]
+    for exp in ("A5_t3", "A5_t1", "Q1_t3", "Q1_t1"):
+        assert f"configs/experiments/stage_b/{exp}.yaml" in calls[1][0]
 
-    default = planned(calibration_args())
-    assert len(default) == 12 and {c.data.name for c in default} == {"t1", "t3"}
-    assert [c.run_name for c in default] == [c.run_name for c in calibrate.plan(["t1", "t3"], [])]
-    again = planned(calibration_args(CALIBRATION_TASKS="t3", CALIBRATION_SET=["data.task_knobs={n_extra: 6}"]))
-    assert len(again) == 6 and all(c.data.name == "t3" and c.data.task_knobs == {"n_extra": 6} for c in again)
-    blocked = planned(calibration_args(CALIBRATION_TASKS="t3", CALIBRATION_SET=["data.layout=blocked"]))
-    assert all(c.data.layout == "blocked" for c in blocked)
+    parsed = calibrate.parser().parse_args(["plan", *shlex.split(ns["CALIBRATION_ARGS"])])
+    assert len(calibrate.plan(parsed.task, parsed.set)) == 12
+    cal_runs = [c for c in calls if "qair.tasks.calibrate run" in c[0]]
+    assert len(cal_runs) == 2
 
+    train_jobs = [job for _, _, _, job in ns["STAGE_B_JOBS"]]
+    assert len(train_jobs) == 6
+    for job in train_jobs:
+        cfg = load_config(REPO_ROOT / job[0], job[1:])
+        assert cfg.data.train_subset == 8000
+    assert any("section_B_final" in s for s in ns["_saves"])
 
-def test_stage_b_settings_refuse_a_prosqa_run_group() -> None:
+    # Scoped re-calibration and ProsQA RUN_GROUP refusal
+    ns2, _, _ = exec_with_control(
+        nb_path,
+        ["B2"],
+        {
+            "ACTIVE_SECTION": "B",
+            "RUN_GROUP": "Stage_B_calibration_01",
+            "CALIBRATION_TASKS": "t3",
+            "CALIBRATION_SET": ["data.layout=blocked"],
+        },
+    )
+    p2 = calibrate.parser().parse_args(["plan", *shlex.split(ns2["CALIBRATION_ARGS"])])
+    assert all(c.data.layout == "blocked" and c.data.name == "t3" for c in calibrate.plan(p2.task, p2.set))
+
     with pytest.raises(ValueError, match="Stage_B_calibration_01"):
-        calibration_args(run_group="Zhu_Run_01")
+        exec_with_control(nb_path, ["B2"], {"ACTIVE_SECTION": "B", "RUN_GROUP": "Zhu_Run_01"})
 
 
-def test_stage_b_diagnosis_cells_run_and_report_the_t1_diagnosis() -> None:
-    run, report = stage_b_cell(13), stage_b_cell(14)
-    assert re.search(r'^DIAG_ONLY = ""  #@param', run, re.M) and re.search(r"^DIAG_STEPS = 20000  #@param", run, re.M)
-    assert run.rstrip().endswith("!python -m qair.tasks.diagnose run {DIAG_ARGS}")
-    assert report.rstrip().endswith("!python -m qair.tasks.diagnose report {DIAG_ARGS}")
-    assert '"Stage_B_diag_01"' in stage_b_cell(1)
-    namespace: dict = {"RUN_GROUP": "Stage_B_diag_01"}
-    exec("\n".join(line for line in run.splitlines() if not line.lstrip().startswith("!")), namespace)  # noqa: S102
-    assert namespace["DIAG_ARGS"] == "--steps 20000"
+# ------------------------------------------------------------------ Section C (ProsQA)
+@pytest.mark.parametrize("nb_path", [COLAB_NB, KAGGLE_NB], ids=["colab", "kaggle"])
+@pytest.mark.parametrize("experiment", EXPECTED_PROSQA)
+def test_stage_c_blank_fields_reproduce_experiment_yaml(nb_path: Path, experiment: str) -> None:
+    ns, calls, _ = exec_with_control(
+        nb_path,
+        ["C2"],
+        {"ACTIVE_SECTION": "C", "EXPERIMENT": experiment, "SEEDS": [0], "MAX_MINUTES": 0, "RUN_C2_TRAIN": False},
+    )
+    args = ns["RUN_ARGS"]
+    path = REPO_ROOT / args[0]
+    assert path.exists()
+    assert load_config(path, args[1:]) == load_config(path, ["seed=0"])
+    assert calls[0][0].startswith("python -m qair.config --brief ")
+    assert not any("qair.train" in c[0] for c in calls)
 
 
-# ------------------------------------------------------------------- Kaggle GPU T4 driver
-KAGGLE_NOTEBOOK = REPO_ROOT / "notebooks" / "kaggle_driver.ipynb"
+@pytest.mark.parametrize("nb_path", [COLAB_NB, KAGGLE_NB], ids=["colab", "kaggle"])
+def test_stage_c_overrides_and_data_bench_eval(nb_path: Path) -> None:
+    ns, calls, _ = exec_with_control(
+        nb_path,
+        ["C1", "C2", "C3"],
+        {
+            "ACTIVE_SECTION": "C",
+            "RUN_C1_DATA_BENCH": True,
+            "RUN_C1_SMOKE": True,
+            "RUN_C2_TRAIN": True,
+            "RUN_C3_EVAL": True,
+            "EVAL_SPLIT": "test",
+            "EXPERIMENT": "Q1_circuit",
+            "SEEDS": [0, 1],
+            "TRAIN_SUBSET": "1000",
+            "PATIENCE": "off",
+            "MAX_EPOCHS": "7",
+            "N_LAYERS": "3",
+            "N_HEADS": "2",
+            "MAX_MINUTES": 30,
+            "EXTRA_OVERRIDES": "train.micro_batch_size=32",
+        },
+    )
+    cfg = load_config(REPO_ROOT / ns["RUN_ARGS"][0], ns["RUN_ARGS"][1:])
+    assert cfg.exp_id == "Q1_circuit" and cfg.data.train_subset == 1000 and cfg.train.patience == "off"
+    assert cfg.train.max_epochs == 7 and (cfg.model.n_layers, cfg.model.n_heads) == (3, 2)
+    assert cfg.train.max_minutes == 30 and cfg.train.micro_batch_size == 32
+
+    cmds = [c[0] for c in calls]
+    assert "python -m qair.data.preprocess" in cmds[0]
+    assert any("smoke_b1.yaml" in c for c in cmds)
+    assert any("qair.bench" in c and "B1_zhu_sym.yaml" in c for c in cmds)
+    assert sum("qair.train configs/experiments/Q1_circuit.yaml" in c for c in cmds) == 2
+    assert sum("qair.report" in c for c in cmds) == 2
+    assert sum("qair.eval" in c and "eval.split=test" in c for c in cmds) == 2
+    assert any("section_C_final" in s for s in ns["_saves"])
 
 
-def kaggle_cells() -> list[str]:
-    nb = json.loads(KAGGLE_NOTEBOOK.read_text(encoding="utf-8"))
-    return ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+# ------------------------------------------------------------------ Kaggle persistence & rclone
+def test_kaggle_export_atomic_freeguard_tmp_exclusion_and_finally(tmp_path: Path, monkeypatch) -> None:
+    cmap = cell_map(KAGGLE_NB)
+    work = tmp_path / "working"
+    tmp_dir = tmp_path / "tmp"
+    root = work / "Stage_B_diag_01"
+    (root / "results").mkdir(parents=True)
+    (root / "checkpoints" / "run_a").mkdir(parents=True)
+    work.mkdir(exist_ok=True)
+    tmp_dir.mkdir(exist_ok=True)
+    (root / "results" / "summary.txt").write_text("ok\n", encoding="utf-8")
+    (root / "results" / "partial.tmp").write_text("ignore", encoding="utf-8")
+    (root / "checkpoints" / "run_a" / "last.pt").write_bytes(b"x" * 2048)
+    (root / "checkpoints" / "run_a" / "writing.pt.tmp").write_bytes(b"y" * 256)
+
+    ns: dict = {
+        "QAIR_ROOT": str(root),
+        "RUN_GROUP": "Stage_B_diag_01",
+        "INCLUDE_CHECKPOINTS": True,
+        "AUTO_EXPORT_EACH_RUN": True,
+        "CLOUD_BACKUP": "none",
+        "RCLONE_REMOTE": "gdrive:qAIR_2.0",
+        "SYNC_INTERVAL_SEC": 300,
+    }
+    exec(cmap["3"], ns)  # noqa: S102
+    ns["WORKING_DIR"] = str(work)
+    ns["TMP_DIR"] = str(tmp_dir)
+
+    # Normal export creates both archives atomically and excludes *.tmp files.
+    ns["export_archive"]("t1")
+    res_zip = work / "Stage_B_diag_01_results.zip"
+    full_zip = work / "Stage_B_diag_01_full.zip"
+    assert res_zip.exists() and full_zip.exists()
+    with zipfile.ZipFile(res_zip) as zf:
+        assert zf.namelist() == ["results/summary.txt"]
+    with zipfile.ZipFile(full_zip) as zf:
+        names = set(zf.namelist())
+        assert "results/summary.txt" in names and "checkpoints/run_a/last.pt" in names
+        assert not any(n.endswith(".tmp") for n in names)
+
+    # Second export replaces the single archive (no duplicate zips).
+    (root / "results" / "summary.txt").write_text("updated\n", encoding="utf-8")
+    ns["export_archive"]("t2")
+    assert sorted(p.name for p in work.glob("*.zip")) == [
+        "Stage_B_diag_01_full.zip",
+        "Stage_B_diag_01_results.zip",
+    ]
+    with zipfile.ZipFile(res_zip) as zf:
+        assert zf.read("results/summary.txt") == b"updated\n"
+
+    # Low free-space guard skips full checkpoint zip instead of crashing.
+    full_zip.unlink()
+    real_du = shutil.disk_usage
+    monkeypatch.setattr(
+        shutil,
+        "disk_usage",
+        lambda p: SimpleNamespace(total=10000, used=9000, free=1000),
+    )
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        ns["export_archive"]("low_disk")
+    assert res_zip.exists() and not full_zip.exists()
+    assert "skipping full checkpoint zip" in buf.getvalue()
+    monkeypatch.setattr(shutil, "disk_usage", real_du)
+
+    # run_step runs export_archive + rclone_sync in finally even when command fails.
+    rclone_calls: list[list[str]] = []
+    ns["CLOUD_BACKUP"] = "rclone"
+    ns["INCLUDE_CHECKPOINTS"] = False
+    orig_run = subprocess.run
+
+    def fake_subprocess_run(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd and cmd[0] == "rclone":
+            rclone_calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return orig_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
+    with pytest.raises(subprocess.CalledProcessError):
+        ns["run_step"]("python -c 'import sys; sys.exit(2)'", tag="fail_case")
+    assert any(c[0] == "rclone" and "--exclude=*.tmp" in c for c in rclone_calls)
+    assert res_zip.exists()
 
 
-def kaggle_cell(prefix: str) -> str:
-    (cell,) = [c for c in kaggle_cells() if c.startswith(prefix)]
-    return cell
+def test_kaggle_rclone_missing_secret_fails_clearly(tmp_path: Path, monkeypatch) -> None:
+    cmap = cell_map(KAGGLE_NB)
+    repo = tmp_path / "qAIR_2.0_code"
+    (repo / ".git").mkdir(parents=True)
+    orig_run = subprocess.run
 
+    def fake_run(cmd, *a, **kw):
+        if isinstance(cmd, list) and cmd and cmd[0] == "git":
+            return subprocess.CompletedProcess(cmd, 0, stdout="deadbeef mock\n", stderr="")
+        if isinstance(cmd, list) and "-m" in cmd and "pip" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return orig_run(cmd, *a, **kw)
 
-def _exec_stubbed(source: str, overrides: dict) -> dict:
-    lines = []
-    for line in source.splitlines():
-        name = line.split("=")[0].strip()
-        if name in overrides and not line.lstrip().startswith(("if ", "for ", "#")):
-            line = f"{name} = {overrides[name]!r}"
-        if line.lstrip().startswith("!"):
-            line = line[: len(line) - len(line.lstrip())] + "pass"
-        lines.append(line)
-    namespace: dict = {}
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/rclone" if name == "rclone" else None)
+    monkeypatch.setitem(sys.modules, "kaggle_secrets", SimpleNamespace(
+        UserSecretsClient=lambda: SimpleNamespace(get_secret=lambda k: "")
+    ))
+
+    # Avoid actually chdir-ing into tmp_path/qAIR_2.0_code or touching /kaggle/working.
+    c2 = cmap["2"].replace('REPO = "/kaggle/working/qAIR_2.0_code"', f"REPO = {str(repo)!r}")
+    c2 = c2.replace('QAIR_ROOT = f"/kaggle/working/{RUN_GROUP}"', f'QAIR_ROOT = f"{tmp_path}/{{RUN_GROUP}}"')
+    c2 = c2.replace('QAIR_SCRATCH = "/tmp/qair_scratch"', f'QAIR_SCRATCH = "{tmp_path}/scratch"')
+
+    ns: dict = {
+        "BRANCH": "main",
+        "REPO_URL": "https://example.invalid/repo.git",
+        "COMMIT": "",
+        "RUN_GROUP": "Stage_B_diag_01",
+        "GPU_ID": 0,
+        "RESUME_FROM": "",
+        "CLOUD_BACKUP": "rclone",
+        "RCLONE_REMOTE": "gdrive:qAIR_2.0",
+    }
     cwd = os.getcwd()
     try:
-        os.chdir(REPO_ROOT)
-        exec("\n".join(lines), namespace)  # noqa: S102 - our own notebook cell
+        with pytest.raises(RuntimeError, match="RCLONE_CONF"):
+            exec(c2, ns)  # noqa: S102
     finally:
         os.chdir(cwd)
-    return namespace
-
-
-def test_kaggle_driver_is_thin_and_every_module_and_config_exists() -> None:
-    source = "\n".join(kaggle_cells())
-    assert not re.search(r"^\s*(from|import) qair", source, re.M)
-    modules = {m for m in re.findall(r"python -m (qair[\w.]*)", source)}
-    expected = {
-        "qair.train", "qair.eval", "qair.report", "qair.bench", "qair.config",
-        "qair.data.preprocess", "qair.tasks.calibrate", "qair.tasks.diagnose",
-    }
-    assert expected <= modules
-    for module in modules:
-        assert importlib.util.find_spec(module) is not None, module
-    for path in re.findall(r"(configs/\S+\.yaml)", source):
-        if "{" not in path:
-            assert (REPO_ROOT / path).exists(), path
-    assert "torch.cuda.is_available()" in kaggle_cell("# 2. Setup")
-    assert "QAIR_ROOT=/tmp/qair_smoke" in kaggle_cell("# B1. Stage B GPU Smoke")
-    assert "QAIR_ROOT=/tmp/qair_smoke" in kaggle_cell("# C1. ProsQA Data Preprocess")
-
-
-def test_kaggle_prosqa_cell_resolves_every_offered_experiment() -> None:
-    cell = kaggle_cell("# C2. ProsQA Run Settings")
-    offered = ast.literal_eval(re.search(r"^PROSQA_OFFERED = (\[.*?\])", cell, re.M).group(1))
-    assert {"B1_zhu_sym", "Q1_circuit", "A5", "A8", "A1", "A7", "A7c", "Q1_dense"} <= set(offered)
-    for exp in offered:
-        ns = _exec_stubbed(cell, {"EXPERIMENT": exp, "SEEDS": [0], "RUN_NOW": False, "MAX_MINUTES": 0})
-        args = ns["RUN_ARGS"]
-        path = REPO_ROOT / args[0]
-        assert path.exists(), exp
-        assert load_config(path, args[1:]) == load_config(path, ["seed=0"]), exp
-
-
-def test_kaggle_stage_b_main_cell_resolves_every_offered_experiment() -> None:
-    cell = kaggle_cell("# B3. Stage B Main Runs")
-    offered = ast.literal_eval(re.search(r"^STAGE_B_EXPERIMENTS = (\[.*?\])", cell, re.M).group(1))
-    assert set(offered) == {"Q1_t1", "Q1_t3", "A5_t1", "A5_t3", "A8_t1", "A8_t3"}
-    for exp in offered:
-        ns = _exec_stubbed(cell, {"STAGE_B_EXP": exp, "STAGE_B_SEEDS": [0], "STAGE_B_SUBSETS": [8000],
-                                 "STAGE_B_MAX_MINUTES": 0, "STAGE_B_RUN": False})
-        args = ns["STAGE_B_JOBS"][0]
-        path = REPO_ROOT / args[0]
-        assert path.exists(), exp
-        cfg = load_config(path, args[1:])
-        assert cfg.exp_id == exp and cfg.data.train_subset == 8000

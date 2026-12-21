@@ -43,6 +43,15 @@ Tasks where interference should not help (retrieval, composition) are controls w
 predicted equivalence. ProsQA alone cannot separate these (section 12, B1_zhu_sym), so it
 is external validation, run last.
 
+*Amended 2026-12-22 (amendment A-7, section 7), before any Q1 run on ProsQA:* Stage B
+stopped after its calibration failed (section 12), so ProsQA is now the main experiment.
+Two lines of evidence keep a pre-registered test, on ProsQA's rule-wrong problems:
+- *advantage:* Q1 vs B1_zhu_sym (the same model with softmax attention), in place of A5;
+- *causality:* Q1 vs A8.
+
+*Mechanism* is reported descriptively (section 9). *Dose-response* and the retrieval
+control are not tested. The thesis states these limits.
+
 **Core claim: deferred measurement.** CoT collapses to one discrete token after every
 step. Our model keeps only *soft* measurements (expectation values) inside the network and
 collapses once, at the output. Training uses next-token NLL over the vocabulary; evaluation
@@ -94,7 +103,10 @@ measurement is what matters.
 - My local machine may have no GPU. Every component must run on CPU with a tiny config
   (seconds) for tests and smoke runs. **Never start long training runs locally.**
   Local env: `.venv` with Python 3.12 (matches Colab) and CPU-only torch.
-  Device selection is CUDA if available, else CPU. Never MPS (patchy complex support).
+  Device selection is CUDA if available, else CPU. Never MPS (patchy complex support) for
+  a reported run. *Since 2026-12-22* `QAIR_DEVICE=mps` is opt-in, for smoke runs and analysis
+  (e.g. `qair.analysis.dump_amplitudes`) on the M4 only. Two caveats: no test checks the
+  complex ops on MPS against CPU, and MPS runs in fp32 while the T4 uses fp16 autocast.
 - Google Drive layout. Paths come from config/env, never hard-coded:
   ```
   /content/drive/MyDrive/<DRIVE_FOLDER>/<RUN_GROUP>/   # e.g. qAIR_2.0/Zhu_Run_01
@@ -399,8 +411,9 @@ Implementation notes:
   - This is the same function as a·|a|^(β−1) normalised so that Σ_j|c_ij|² = 1, with no
     NaN at masked zeros and no underflow at large β.
 - Dropout on the complex coefficients (decided 2026-12-12). The recipe's attention dropout
-  (on softmax probabilities in the baselines) becomes inverted dropout on c_ij, with the
-  same p, before the values are mixed.
+  (on softmax probabilities in the baselines) becomes dropout on c_ij, with the same p,
+  before the values are mixed. Kept coefficients are scaled by 1/√(1−p), not 1/(1−p), so
+  the expected Born norm Σ_j|c_ij|² is unchanged (2026-12-17, section 12).
 - Every parameter is stored as a real tensor (BornHead basis as re/im, circuit angles real).
 - Value mixing is linear, so Σ_j c_ij U_v ψ_j = U_v Σ_j c_ij ψ_j. U_v therefore also
   acts as a learned measurement basis for the Pauli readout. The readout itself sees only
@@ -449,13 +462,17 @@ Resolved decisions (2026-12-08):
 Order since 2026-12-16: **Stage B**, the synthetic hypothesis suite (pre-registered below),
 then **Stage C**, ProsQA (the table and analysis that follow; 3 seeds each).
 
+*Amended 2026-12-22 (A-7):* Stage B is stopped and Stage C (ProsQA) is the main experiment.
+Only Q1-circuit and A8 are trained (3 seeds each), and A5 is not run. See "Amendment A-7"
+under the Stage C analysis.
+
 | ID | Model | Notes | Matched to | Priority |
 |----|-------|-------|------------|----------|
 | Q1-circuit | quantum GPT, circuit gates, Pauli readout, `no_cot` | **main model** | | P1 |
 | B1 | softmax GPT, `no_cot` | direct-answer baseline (original recipe; memorised, see section 12) | | P1 |
 | B1_zhu | softmax GPT, `no_cot`, Zhu et al. recipe (`configs/recipes/zhu.yaml`) | recipe check: can a baseline learn ProsQA from scratch at all? | | P1 |
 | B2_zhu | softmax GPT, `cot`, Zhu et al. recipe | recipe check with explicit CoT | | P1 |
-| B1_zhu_sym | softmax GPT, `no_cot`, symbolic encoding, Zhu et al. recipe as their code runs it (`configs/recipes/zhu_sym.yaml`) | **the official baseline** (3 seeds, 2026-12-16): test 3-4 67.7 ± 3.3%, close to but below the paper's ~75%; 43.5 ± 7.4% where the fewer-parents rule is wrong (section 12) | | P1 |
+| B1_zhu_sym | softmax GPT, `no_cot`, symbolic encoding, Zhu et al. recipe as their code runs it (`configs/recipes/zhu_sym.yaml`) | **the official baseline** (3 seeds, 2026-12-16): test 3-4 67.7 ± 3.2%, close to but below the paper's ~75%; 43.5 ± 7.4% where the fewer-parents rule is wrong (section 12) | | P1 |
 | B2_zhu_sym | softmax GPT, `cot` (shortest path of node ids), symbolic, `zhu_sym` recipe | the same with explicit CoT | | P1 |
 | A5 | **parameter-matched classical**: softmax GPT with only the MLP hidden width resized (wider or narrower, as needed) to Q1-circuit's real-DOF count | **the key control** | Q1-circuit | P1 |
 | A8 | Q1-circuit with `mixing=incoherent`: a classical mixture of the values instead of a superposition (all cross terms dropped) | **does interference itself help?** The mechanism control; Stage 1 | Q1-circuit (exact) | P1 |
@@ -744,6 +761,48 @@ the validated `zhu_sym` recipe and data, unchanged.
 - No model is tuned. If a model cannot train under `zhu_sym`, any recipe change applies to
   every model, and the baselines are re-run.
 
+**Amendment A-7** (2026-12-22, before any Q1-circuit or A8 run on ProsQA; no Q1 result
+has been seen).
+
+Why:
+- Stage B's A5 calibration failed on both tasks (section 12, 2026-12-17).
+- The compute left (about 50 Colab units, plus Kaggle's free T4) covers Q1-circuit and A8
+  on ProsQA, but not a new classical baseline as well.
+
+The changes:
+- **Primary comparison: Q1-circuit vs B1_zhu_sym**, in place of A5. Same metric
+  (`acc_rule_wrong`, test 3-4, n = 82) and same paired bootstrap. B1_zhu_sym's 3 finished
+  seeds (`Zhu_Run_02`) are reused, not re-run.
+  - B1_zhu_sym is the same model with softmax attention: the same skeleton, MLP width,
+    head, recipe and data. Only the attention block differs (tested).
+  - Q1-circuit has fewer real parameters (12,650,904 vs 14,602,776), so an advantage for
+    Q1 cannot come from extra parameters. A5, matched within ±1%, would add one thing
+    only: whether Q1 is better per parameter if the two tie. It is not run.
+  - B1_zhu_sym's training code path is unchanged. Checked 2026-12-22: a tiny symbolic
+    softmax model (`smoke_sym`, `no_cot`, 30 steps) gave identical losses, learning rates
+    and gradient norms at B1_zhu_sym's commit (731d88c) and at the current code. A test
+    pins its run name and config hash.
+- Known differences from B1_zhu_sym, recorded rather than fixed (it has already run):
+  1. B1_zhu_sym's per-head temperature was weight-decayed (decay on all parameters).
+     Q1's sharpness β and circuit angles are exempt (2026-12-17, section 12). Over a run
+     the decay moves the temperature toward 1 by about 1.7% (lr 1e-4 × decay 0.01 ×
+     17,400 steps).
+  2. Torch and CUDA versions differ by date. Every run logs them, and all are on T4s.
+  3. Its results predate `acc_rule_tie` and `acc_rule_not_right`. These come from
+     re-evaluating its best.pt, with no training.
+- **Mechanism comparison unchanged:** Q1-circuit vs A8 (exactly matched), same metric and
+  bootstrap. Both are trained at the current code on T4s (Colab or Kaggle), 3 seeds each.
+  The Pauli readouts and the cancellation ratio (section 9) are reported descriptively.
+- **Stage B is reported as attempted:** the pre-registration, the shortcut audit, the
+  failed calibration and the T1 diagnosis (section 12). No Stage B run on Q1 took place;
+  C1 and P1-P5 are not tested.
+- **External references** are descriptive only, never in a statistical comparison, and
+  in their own labelled tiers in `scripts/build_thesis_benchmark_table.py`:
+  - published ProsQA results: pretrained and fine-tuned GPT-2 (124M), final-answer
+    accuracy on all 500 test problems. A different model size, training and metric, so
+    not comparable. Zhu et al.'s from-scratch models are the closest;
+  - off-the-shelf instruct LLMs (Qwen2.5), with answers parsed from generated text.
+
 ### Step experiments (decided 2026-12-12, Phase 3b)
 
 Latent steps are a setting that gives the attention more room to reason, not a new thesis.
@@ -757,6 +816,16 @@ Latent steps are a setting that gives the attention more room to reason, not a n
 
 *Updated 2026-12-16:* Stage B (above) now runs before the ProsQA runs below. Its own
 compute comes from `qair.bench` on the synthetic configs. "Stage 1" below is now Stage C.
+
+*Replaced 2026-12-22 (amendment A-7): there are no stages now.* The whole plan is one set
+of ProsQA runs:
+- Q1-circuit, 3 seeds on Colab: 7.27 h each on a T4 (`qair.bench`), about 44 of the
+  roughly 50 units left. A T4 can't fit the batch of 256, so it uses
+  `train.micro_batch_size=128`.
+- A8, 3 seeds on Kaggle's free T4.
+- Compared with B1_zhu_sym's 3 finished seeds.
+
+The plan below is kept for the record.
 
 Within about 200 Colab Pro units (about 100 T4-hours at roughly 2 units per hour; check
 the rate in Colab), items 1-3 always fit:
@@ -1154,11 +1223,13 @@ when an experiment has established it.
     | block | n | seed 0 | seed 1 | seed 2 | mean ± std |
     |---|---|---|---|---|---|
     | valid 3-4 | 257 | 73.9 | 72.4 | 73.5 | 73.3 ± 0.8 |
-    | test 3-4 | 419 | 71.4 | 66.6 | 65.2 | 67.7 ± 3.3 |
+    | test 3-4 | 419 | 71.4 | 66.6 | 65.2 | 67.7 ± 3.2 |
     | test 3-4, rule wrong | 82 | 51.2 | 36.6 | 42.7 | **43.5 ± 7.4** |
     | test_ood 5-6 | 81 | 72.8 | 72.8 | 65.4 | 70.4 ± 4.3 |
 
-    (Accuracy in %; std is the sample standard deviation over the 3 seeds.)
+    (Accuracy in %; std is the sample standard deviation over the 3 seeds, from the unrounded
+    accuracies. Corrected 2026-12-22: the test 3-4 std was first given as 3.3, computed from
+    the rounded per-seed values.)
   - The fewer-parents rule scores 65.2% on test 3-4. Seeds 1 and 2 score at that level
     (66.6% and 65.2%).
   - Test 3-4 accuracy is close to but below the ~75% Zhu et al. report for no-CoT.
@@ -1203,3 +1274,48 @@ when an experiment has established it.
     mentioned" 25.5% before, 25.0% after). No problem was duplicated within or across
     splits in any task.
 - **2026-12-17: Pre-GPU quantum bug fixes (before any Q1 run).** Fixed `CircuitGate` init to `Uniform[-π, π]` (breaking `U_kᴴ U_q ≈ I` symmetry lock), amplitude dropout scaling to `1/√(1−p)` (preserving expected Born norm), weight-decay exemption for `CircuitGate.angles` and `log_sharpness`, padding-masked `attention_stats`, and smooth `A3` `|a|` gradient guard.
+- **2026-12-16: B2_zhu_sym (explicit CoT over node ids), seed 0, scored below B1_zhu_sym.**
+  - Run `B2_zhu_sym_q6_nfull_e300poff_5c0d29_s0` (Drive group `Zhu_Run_02`), git 39beab3,
+    300 epochs, best checkpoint at epoch 138.
+  - Valid 3-4: 64.2% (rule-wrong 41.2%, n = 51).
+  - Test 3-4: 55.4% (rule-wrong **34.1%**, 28/82; exact match 54.7%).
+  - Test_ood 5-6: 55.6%.
+  - 0% forced endings; a mean of 3.5 generated CoT tokens.
+  - One seed; not a reported result. Cause not established.
+- **2026-12-17: Stage B A5 calibration failed on both tasks.**
+  - Setup: run group `Stage_B_calibration_01`, Colab T4, seeds 900-902, both lrs.
+  - T1 (N = 2k; suite 30336ed38ff9): 25.3% at lr 3e-4 and 25.9% at lr 1e-3 (chance 25%).
+    It passed the "below 90%" rule only because it sat at chance.
+  - T3 (N = 8k; suite a3f0e7abd19d): 13.9% at both lrs (chance 12.5%), so criteria 1 and
+    2 of A-5 failed.
+  - Valid loss rose from about step 1000 while training loss fell: memorisation.
+  - The generators were not frozen. No Q1 or A8 run took place on Stage B.
+- **2026-12-17: T1 diagnosis (A5 only, seed 990, lr 1e-3, 20k steps, patience off).**
+  - Runs: `qair.tasks.diagnose`, run group `Stage_B_diag_01` on Colab. Re-run on Kaggle
+    (2026-12-21, commit f1353eb) with the same numbers for the slot and query-position
+    conditions; the others again at chance (within 1.5 points).
+
+    | condition | best valid / train acc (%) | valid ≥ 50% from step |
+    |---|---|---|
+    | slots, 2k (the calibration cell) | 26.2 / 98.2 | never |
+    | slots, 8k | **95.6 / 100** | 17,000 |
+    | slots, 32k | 26.9 / 44.4 (train 87.5 at the end) | never |
+    | slots, new problems every epoch | 27.7 / 24.4 | never |
+    | token format, 2k / 32k | 26.8 / 100; 26.7 / 51.6 | never |
+    | shared slot symbols, 32k | 27.7 / 60.3 | never |
+    | query at the answer position, 32k | **100 / 100** | 13,000 |
+    | shared symbols + query at answer, 32k | 26.8 / 60.5 | never |
+
+  - Observed: two conditions learned, 8k problems late and the query placed at the answer
+    position. 32k problems in the same layout did not learn within 20k steps, so more
+    data alone does not explain it. One seed. Cause not established.
+- **2026-12-22: Q1-circuit on the M4 (MPS) is too slow to train; Stage B stopped (A-7).**
+  - `qair.bench` on the M4 (MPS, fp32, micro-batch 32, `Stage_C_ProsQA_01`): 7.5 s per
+    step, so about 36.6 h for 300 epochs. Throughput fell from 4,323 to 3,610 tokens/s
+    over the first 40 steps (fanless).
+  - That run stopped at step 40, with no checkpoint. Not a result.
+  - Decision (amendment A-7, section 7): Stage B stops, and ProsQA is the main
+    experiment. Q1-circuit and A8 are trained on T4s; Q1-circuit is compared with
+    B1_zhu_sym (primary) and A8 (mechanism).
+  - B1_zhu_sym's training code was checked unchanged (identical 30-step losses at 731d88c
+    and the current code).

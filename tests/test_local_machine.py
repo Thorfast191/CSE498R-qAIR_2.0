@@ -21,7 +21,7 @@ from qair.utils.ckpt import capture_rng, load_checkpoint, restore_rng, save_chec
 
 LOCAL_NB_DIR = REPO_ROOT / "notebooks" / "local_machine"
 NOTEBOOKS = {
-    "Q1_circuit": (LOCAL_NB_DIR / "run_Q1_circuit.ipynb", 64),
+    "Q1_circuit": (LOCAL_NB_DIR / "run_Q1_circuit.ipynb", 32),  # 32: 16 GB M4 (2026-12-22)
     "A5": (LOCAL_NB_DIR / "run_A5.ipynb", 128),
     "A8": (LOCAL_NB_DIR / "run_A8.ipynb", 64),
 }

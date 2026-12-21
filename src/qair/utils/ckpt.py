@@ -27,14 +27,19 @@ import torch
 from qair.paths import REPO_ROOT
 
 
+def _mps_available() -> bool:
+    return hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+
+
 def capture_rng() -> dict[str, Any]:
-    """Python, NumPy, torch CPU and CUDA generator states, in weights_only-safe types."""
+    """Python, NumPy, torch CPU, CUDA and MPS generator states, in weights_only-safe types."""
     name, keys, pos, has_gauss, cached = np.random.get_state()
     return {
         "python": random.getstate(),
         "numpy": [name, keys.tolist(), int(pos), int(has_gauss), float(cached)],
         "torch": torch.get_rng_state(),
         "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+        "mps": torch.mps.get_rng_state() if _mps_available() and hasattr(torch.mps, "get_rng_state") else None,
     }
 
 
@@ -44,8 +49,10 @@ def restore_rng(state: dict[str, Any]) -> None:
     name, keys, pos, has_gauss, cached = state["numpy"]
     np.random.set_state((name, np.asarray(keys, dtype=np.uint32), pos, has_gauss, cached))
     torch.set_rng_state(state["torch"])
-    if state["cuda"] and torch.cuda.is_available():
+    if state.get("cuda") and torch.cuda.is_available():
         torch.cuda.set_rng_state_all(state["cuda"])
+    if state.get("mps") is not None and _mps_available() and hasattr(torch.mps, "set_rng_state"):
+        torch.mps.set_rng_state(state["mps"])
 
 
 def save_checkpoint(obj: dict[str, Any], path: Path, keep_previous: bool = False) -> None:
@@ -92,12 +99,15 @@ def git_info() -> dict[str, Any]:
 def env_info() -> dict[str, Any]:
     """Exact software and hardware versions, logged with every run."""
     cuda = torch.cuda.is_available()
+    mps = _mps_available()
+    pref = os.environ.get("QAIR_DEVICE", "").strip().lower()
     return {
         "python": platform.python_version(),
         "torch": torch.__version__,
         "numpy": np.__version__,
         "cuda": torch.version.cuda if cuda else None,
         "cudnn": torch.backends.cudnn.version() if cuda else None,
-        "gpu": torch.cuda.get_device_name(0) if cuda else None,
+        "mps": mps,
+        "gpu": torch.cuda.get_device_name(0) if cuda else ("Apple MPS" if mps and pref in ("mps", "auto") else None),
         "platform": platform.platform(),
     }

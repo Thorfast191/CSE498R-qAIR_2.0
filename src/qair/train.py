@@ -31,6 +31,7 @@ import contextlib
 import dataclasses
 import json
 import math
+import os
 import time
 import warnings
 from dataclasses import dataclass
@@ -71,11 +72,34 @@ DIAG_BATCH = 64   # examples of the eval split used for the per-epoch attention 
 EPOCH_FIELDS = ("epoch", "step", "train_s", "eval_s", "tokens", "padded_tokens", "tokens_per_s",
                 "loss", "eval_acc", "est_run_min", "est_full_min", "resumed")
 STOP_STATUSES = ("completed", "early_stopped", "target_reached")
+DEVICE_ENV = "QAIR_DEVICE"
 
 
-def pick_device() -> torch.device:
-    """CUDA if available, else CPU. Never MPS (patchy complex-number support)."""
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+def pick_device(preference: str | None = None) -> torch.device:
+    """Select compute device from `preference` or `QAIR_DEVICE` env var.
+
+    Default (unset / empty or "cuda"): CUDA if available, else CPU (matching CLAUDE.md §3).
+    Opt-in values: "cpu", "mps" (warns and falls back to CPU if unavailable), or "auto"
+    (CUDA > MPS > CPU).
+    """
+    pref = (preference if preference is not None else os.environ.get(DEVICE_ENV, "")).strip().lower()
+    mps_ok = hasattr(torch.backends, "mps") and torch.backends.mps.is_available()
+    if pref == "cpu":
+        return torch.device("cpu")
+    if pref == "mps":
+        if mps_ok:
+            return torch.device("mps")
+        warnings.warn(f"{DEVICE_ENV}='mps' requested, but MPS is unavailable; falling back to CPU")
+        return torch.device("cpu")
+    if pref == "auto":
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if mps_ok:
+            return torch.device("mps")
+        return torch.device("cpu")
+    if pref in ("", "cuda"):
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    raise ValueError(f"Unknown device preference {pref!r} (expected '', 'cuda', 'mps', 'cpu', or 'auto')")
 
 
 # --------------------------------------------------------------------------------------
@@ -224,7 +248,7 @@ class Trainer:
         self.model = build_model(cfg.model, self.vocab_size()).to(self.device)
         self.optimizer = torch.optim.AdamW(param_groups(self.model, t.weight_decay, t.weight_decay_params), lr=t.lr,
                                            betas=tuple(t.betas))
-        self.scaler = torch.amp.GradScaler(self.device.type, enabled=self.amp)
+        self.scaler = torch.amp.GradScaler("cuda" if self.device.type == "cuda" else "cpu", enabled=self.amp)
         self.eval_ds = self.data.by_name(t.eval_split)
         self.mlp_hidden = mlp_width(self.model)
         diag_items = [self.eval_ds[i] for i in range(min(DIAG_BATCH, len(self.eval_ds)))]
@@ -309,7 +333,8 @@ class Trainer:
                                f"not {self.hash}; refusing to mix runs")
         self.model.load_state_dict(state["model"])
         self.optimizer.load_state_dict(state["optimizer"])
-        self.scaler.load_state_dict(state["scaler"])
+        if state.get("scaler"):
+            self.scaler.load_state_dict(state["scaler"])
         restore_rng(state["rng"])
         self.step, self.epoch, self.batch_in_epoch = state["step"], state["epoch"], state["batch_in_epoch"]
         self.best, self.bad_evals = dict(state["best"]), state["bad_evals"]

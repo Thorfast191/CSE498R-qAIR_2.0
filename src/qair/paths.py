@@ -44,6 +44,10 @@ class Paths:
         """Checkpoint folder of a run: `checkpoints/<run_name>/`."""
         return self.checkpoints / run_name
 
+    def amplitudes_dir(self, run_name: str) -> Path:
+        """Amplitude & interference dump folder of a run: `amplitudes/<run_name>/`."""
+        return self.root / "amplitudes" / run_name
+
     def as_dict(self) -> dict[str, str | None]:
         """Paths as strings, for printing and logging."""
         return {f.name: (None if (v := getattr(self, f.name)) is None else str(v)) for f in fields(self)}

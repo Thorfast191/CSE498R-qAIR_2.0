@@ -21,6 +21,8 @@ def set_seed(seed: int, deterministic: bool = True) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available() and hasattr(torch.mps, "manual_seed"):
+        torch.mps.manual_seed(seed)
     if deterministic:
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
         torch.backends.cudnn.deterministic = True

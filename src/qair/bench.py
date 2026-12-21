@@ -37,6 +37,14 @@ SIX_HOURS = 6.0   # a Q1 run this long moves the softmax runs to free GPU time (
 def sync(device: torch.device) -> None:
     if device.type == "cuda":
         torch.cuda.synchronize(device)
+    elif device.type == "mps":
+        torch.mps.synchronize()
+
+
+def _is_oom(exc: BaseException, device: torch.device) -> bool:
+    return isinstance(exc, torch.cuda.OutOfMemoryError) or (
+        device.type == "mps" and isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+    )
 
 
 def time_steps(trainer: Trainer, steps: int, warmup: int) -> list[float]:
@@ -66,11 +74,17 @@ def bench_one(config: Path, overrides: list[str], steps: int, warmup: int, paths
             if device.type == "cuda":
                 torch.cuda.empty_cache()
                 torch.cuda.reset_peak_memory_stats(device)
+            elif device.type == "mps":
+                torch.mps.empty_cache()
             trainer.micro = micro
             times = time_steps(trainer, steps, warmup)
             break
-        except torch.cuda.OutOfMemoryError:
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+            if not _is_oom(exc, device):
+                raise
             trainer.optimizer.zero_grad(set_to_none=True)
+            if device.type == "mps":
+                torch.mps.empty_cache()
             if micro == 1:
                 raise
             micro = max(1, micro // 2)
@@ -96,7 +110,15 @@ def bench_one(config: Path, overrides: list[str], steps: int, warmup: int, paths
         "steps_per_epoch": trainer.steps_per_epoch, "train_epoch_s": train_epoch_s, "eval_s": eval_s,
         "epoch_s": epoch_s, "max_epochs": cfg.train.max_epochs, "max_steps": cfg.train.max_steps,
         "total_steps": trainer.total_steps, "projected_hours": hours,
-        "peak_mem_gb": torch.cuda.max_memory_allocated(device) / 2 ** 30 if device.type == "cuda" else None,
+        "peak_mem_gb": (
+            torch.cuda.max_memory_allocated(device) / 2 ** 30
+            if device.type == "cuda"
+            else (
+                torch.mps.driver_allocated_memory() / 2 ** 30
+                if device.type == "mps" and hasattr(torch.mps, "driver_allocated_memory")
+                else None
+            )
+        ),
         "finite": math.isfinite(metrics["lm_loss"]),
         "env": env_info(), "git": git_info(),
     }
@@ -124,7 +146,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     paths = resolve_paths(load_config(args.configs[0], args.set).paths)
     env = env_info()
-    print(f"benchmark on {env['gpu'] or 'cpu'} (torch {env['torch']}, CUDA {env['cuda']})", flush=True)
+    print(f"benchmark on {env['gpu'] or 'cpu'} (torch {env['torch']}, CUDA {env['cuda']}, MPS {env.get('mps')})",
+          flush=True)
     for config in args.configs:
         record = bench_one(config, args.set, args.steps, args.warmup, paths)
         append_jsonl(paths.results / "bench.jsonl", record)
